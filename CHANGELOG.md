@@ -12,6 +12,14 @@ changes may land in a minor release; they are always called out below.
 
 - `doctor`'s text report ends with a link to [migration help](docs/migration-help.md)
   when it has findings. Clean runs and `--json` output are unchanged.
+- `migrate writeback --state ledger.jsonl` points the host app's rows at what
+  `apply` created: thread external ids, and each user's ACS identity. Until
+  now a replay left every host row naming the old resource, and the app could
+  open nothing. Dry-run (read-only connection) unless `--commit`, which runs
+  as one transaction. Threads that did not finish replaying are not written
+  back, and a user who already holds a different identity on the target is
+  reported as a conflict and left alone. Re-running reads as already done.
+  Exits 1 when anything is left over.
 
 ## [0.11.0] - 2026-09-28
 
