@@ -1,7 +1,24 @@
 import { createReadStream } from 'node:fs';
-import { createInterface } from 'node:readline';
 import { logError } from '../log.ts';
 import { parseRec, type Rec } from './types.ts';
+
+/**
+ * Lines split on `\n` only, with a trailing `\r` dropped.
+ *
+ * Not `readline`: it also breaks on U+2028 and U+2029, which JSON.stringify
+ * leaves unescaped inside strings. Chat text carries them (phones, pasted
+ * documents), and on a real estate 508 messages came back as fragments that
+ * the replay skipped as unparseable.
+ */
+async function* jsonlLines(path: string): AsyncGenerator<string> {
+  let rest = '';
+  for await (const chunk of createReadStream(path, 'utf8') as AsyncIterable<string>) {
+    const parts = (rest + chunk).split('\n');
+    rest = parts.pop() ?? '';
+    for (const p of parts) yield p.endsWith('\r') ? p.slice(0, -1) : p;
+  }
+  if (rest) yield rest.endsWith('\r') ? rest.slice(0, -1) : rest;
+}
 
 /**
  * Stream a JSONL extract. A malformed line is reported by line number and
@@ -9,15 +26,10 @@ import { parseRec, type Rec } from './types.ts';
  * number must never be a line body (PHI).
  */
 export async function* sourceJsonlFile(path: string): AsyncIterable<Rec> {
-  const rl = createInterface({
-    input: createReadStream(path, 'utf8'),
-    crlfDelay: Infinity,
-  });
-
   let lineNo = 0;
   let skipped = 0;
   try {
-    for await (const line of rl) {
+    for await (const line of jsonlLines(path)) {
       lineNo++;
       if (!line.trim()) continue;
       const rec = parseRec(line);

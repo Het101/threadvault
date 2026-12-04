@@ -8,6 +8,17 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading a JSONL extract no longer splits a message whose text holds U+2028
+  or U+2029 (Unicode line and paragraph separators). `JSON.stringify` leaves
+  them unescaped and Node's `readline` treats them as line breaks, so every
+  such message came back as fragments that `plan`, `apply`, `verify` and
+  `backfill --from-jsonl` skipped as unparseable. On a real estate that was
+  508 messages, which a replay would have dropped. Extracts already written
+  are fine; only the reader changed. `plan` warned about it (`line(s)
+  skipped — the replay is incomplete`), which is how it was found.
+
 ## [0.12.0] - 2026-12-04
 
 Minor: three features, no breaking change. Two of them close the gap between a
