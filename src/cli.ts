@@ -57,6 +57,7 @@ const lazy = {
   plan: () => import('./migrate/plan.ts'),
   verify: () => import('./migrate/verify.ts'),
   state: () => import('./migrate/state.ts'),
+  writeback: () => import('./migrate/writeback.ts'),
 };
 
 /** The two env readers are needed by nearly every action; keep them terse. */
@@ -561,8 +562,12 @@ migrate
     '--state <path>',
     'replay ledger: minted identities and per-thread progress. Makes the replay resumable and is the only link between replayed threads and the people in them. Keep it.',
   )
+  .option(
+    '--ensure-participants <path>',
+    'JSONL of {"legacyThreadId","key"}: people who must be on a replayed thread even when the source left them off. key is a ledger key (our user id, or old ACS id).',
+  )
   .option('--commit', 'must be passed to write to ACS (otherwise dry-run)')
-  .action(async (opts: { fromJsonl?: string; fromMirror?: boolean; state?: string; commit?: boolean }) => {
+  .action(async (opts: { fromJsonl?: string; fromMirror?: boolean; state?: string; ensureParticipants?: string; commit?: boolean }) => {
     let db: PgClient | undefined;
     let ledger: ReplayLedgerType | undefined;
     try {
@@ -611,13 +616,17 @@ migrate
         );
       }
 
-      const { migrateApply } = await lazy.apply();
+      const { migrateApply, parseEnsureParticipants } = await lazy.apply();
+      const ensureParticipants = opts.ensureParticipants
+        ? parseEnsureParticipants((await import('node:fs')).readFileSync(opts.ensureParticipants, 'utf8'))
+        : undefined;
       await migrateApply({
         connectionString: cs,
         sourceStream,
         targetResourceGuid,
         commit: !!opts.commit,
         ledger,
+        ensureParticipants,
       });
     } catch (e) {
       logError(e instanceof Error ? e.message : String(e));
@@ -753,6 +762,55 @@ migrate
       }
     },
   );
+
+migrate
+  .command('writeback')
+  .description("Point the host app's thread and user rows at what apply created. Dry-run unless --commit.")
+  .requiredOption('--state <path>', 'the replay ledger written by migrate apply')
+  .option('--config <path>', 'path to threadvault.yml describing the host tables')
+  .option('--commit', 'must be passed to write to the host database (otherwise dry-run)')
+  .option('--json', 'print the report as JSON')
+  .action(async (opts: { state: string; config?: string; commit?: boolean; json?: boolean }) => {
+    let db: PgClient | undefined;
+    let ledger: ReplayLedgerType | undefined;
+    try {
+      const dbUrl = process.env.DATABASE_URL;
+      if (!dbUrl) {
+        logError('DATABASE_URL is not set (point it at the HOST application database)');
+        process.exit(2);
+      }
+      const { host } = (await lazy.config()).loadConfig(opts.config);
+      if (!host) {
+        logError('writeback needs a threadvault.yml `host:` section naming the users and threads tables.');
+        process.exit(2);
+      }
+      ledger = (await lazy.state()).ReplayLedger.open(opts.state);
+      if (!ledger.identities.size && !ledger.threads.size) {
+        logError(`No ledger entries read from ${opts.state}. Nothing to write back.`);
+        process.exit(2);
+      }
+
+      const { connect } = await lazy.pg();
+      db = await connect(dbUrl, !opts.commit);
+      const { migrateWriteback, formatWriteback, writebackExitCode } = await lazy.writeback();
+      const report = await migrateWriteback({
+        db,
+        host,
+        ledger,
+        commit: !!opts.commit,
+        expectResource: (await acsExpectResource()) || undefined,
+      });
+      if (opts.json) logJson(report);
+      else log(formatWriteback(report));
+      process.exitCode = writebackExitCode(report);
+    } catch (e) {
+      logError(e instanceof Error ? e.message : String(e));
+      process.exit(2);
+    } finally {
+      ledger?.close();
+      if (db) await db.end().catch(() => undefined);
+    }
+  });
 
 /**
  * Exported so tests can drive the same commander program a user drives.

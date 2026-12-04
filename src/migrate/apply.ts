@@ -43,11 +43,26 @@ export type ApplyOpts = {
    * it already wrote.
    */
   ledger?: ReplayLedger;
+  /**
+   * Extra participants every replayed thread must end up with, keyed by
+   * legacyThreadId; values are ledger keys (our user id, or an old ACS id).
+   *
+   * The source's participant list is not always the host's. A provider that
+   * only added a person once they spoke leaves them off most threads, and a
+   * host that assumes they are on every thread then gets `Forbidden` the first
+   * time they reply. Keys resolve through the ledger like any participant, so
+   * a seeded key reuses its identity and an unknown one is minted and recorded.
+   */
+  ensureParticipants?: Map<string, string[]>;
 };
 
 export type ApplyStats = {
   threads: number;
   participants: number;
+  /** Of `participants`, those added by ensureParticipants, not the source. */
+  participantsEnsured: number;
+  /** ensureParticipants threads that never appeared in the source. */
+  ensuredThreadsNotInSource: number;
   messages: number;
   identitiesMinted: number;
   /** ACS control messages (participantAdded, topicUpdated, ...) not replayed. */
@@ -104,6 +119,33 @@ function replayMetadata(rec: Extract<Rec, { kind: 'message' }>): Record<string, 
 }
 
 /**
+ * Parse an --ensure-participants file: JSONL, one `{"legacyThreadId", "key"}`
+ * per line. Strict, unlike the ledger: a skipped line here is somebody locked
+ * out of a thread, so any malformed line refuses the whole file.
+ */
+export function parseEnsureParticipants(text: string): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const [i, line] of text.split('\n').entries()) {
+    if (!line.trim()) continue;
+    let d: { legacyThreadId?: unknown; key?: unknown };
+    try {
+      d = JSON.parse(line) as { legacyThreadId?: unknown; key?: unknown };
+    } catch {
+      throw new Error(`--ensure-participants line ${i + 1} is not JSON`);
+    }
+    const t = typeof d?.legacyThreadId === 'string' ? d.legacyThreadId.trim() : '';
+    const k = typeof d?.key === 'string' ? d.key.trim() : '';
+    if (!t || !k) {
+      throw new Error(`--ensure-participants line ${i + 1} needs a non-empty legacyThreadId and key`);
+    }
+    const keys = out.get(t) ?? [];
+    if (!keys.includes(k)) keys.push(k);
+    out.set(t, keys);
+  }
+  return out;
+}
+
+/**
  * Replay a Rec stream onto a target ACS resource.
  *
  * Always restores participants. Always writes originalSenderUserId /
@@ -127,6 +169,8 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
   const stats: ApplyStats = {
     threads: 0,
     participants: 0,
+    participantsEnsured: 0,
+    ensuredThreadsNotInSource: 0,
     messages: 0,
     identitiesMinted: 0,
     skipped: 0,
@@ -143,12 +187,33 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
   // dry run and the commit path hit it, and the dry run hits it first.
   const source = refuseOmittedBodies(opts.sourceStream);
 
+  const ensure = opts.ensureParticipants ?? new Map<string, string[]>();
+  const seenThreads = new Set<string>();
+  const reportUnseenEnsured = () => {
+    stats.ensuredThreadsNotInSource = [...ensure.keys()].filter((t) => !seenThreads.has(t)).length;
+    if (stats.ensuredThreadsNotInSource) {
+      logError(
+        `${stats.ensuredThreadsNotInSource} thread(s) in --ensure-participants are not in the source ` +
+          'and were not touched. Check the file was built from the same extract.',
+      );
+    }
+  };
+
   if (!opts.commit) {
+    // Compared through the ledger, so a seeded key and the source key it
+    // resolves to count once. Keys the ledger has not seen are compared as
+    // written, which can only overcount.
+    const resolve = (k: string) => ledger.identities.get(k) ?? k;
+    const sourceKeys = new Map<string, Set<string>>();
     for await (const rec of source) {
       if (rec.kind === 'thread') {
+        seenThreads.add(rec.legacyThreadId);
         if (ledger.isDone(rec.legacyThreadId)) stats.threadsResumed++;
         else stats.threads++;
       } else if (rec.kind === 'participant') {
+        const keys = sourceKeys.get(rec.legacyThreadId) ?? new Set<string>();
+        keys.add(resolve(identityKey(rec.ourUserId, rec.acsId)));
+        sourceKeys.set(rec.legacyThreadId, keys);
         if (!ledger.isDone(rec.legacyThreadId)) stats.participants++;
       } else if (rec.kind === 'message') {
         if (ledger.isDone(rec.legacyThreadId)) stats.messagesAlreadySent++;
@@ -156,12 +221,24 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
         else stats.skipped++;
       }
     }
+    for (const [legacyId, keys] of ensure) {
+      if (!seenThreads.has(legacyId) || ledger.isDone(legacyId)) continue;
+      const have = sourceKeys.get(legacyId) ?? new Set<string>();
+      for (const k of new Set(keys.map(resolve))) {
+        if (!have.has(k)) stats.participantsEnsured++;
+      }
+    }
+    stats.participants += stats.participantsEnsured;
+    reportUnseenEnsured();
+    const ensureNote = stats.participantsEnsured
+      ? ` (${stats.participantsEnsured} of them from --ensure-participants)`
+      : '';
     const skipNote = stats.skipped ? `, skipping ${stats.skipped} ACS control message(s)` : '';
     const resumeNote = stats.threadsResumed
       ? ` Skipping ${stats.threadsResumed} thread(s) a previous run already finished.`
       : '';
     log(
-      `Dry run: would replay ${stats.threads} thread(s), ${stats.participants} participant(s), ` +
+      `Dry run: would replay ${stats.threads} thread(s), ${stats.participants} participant(s)${ensureNote}, ` +
         `${stats.messages} message(s)${skipNote}.${resumeNote} Pass --commit to write.`,
     );
     return stats;
@@ -208,9 +285,23 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     );
     const tc = migratorChat.getChatThreadClient(targetThreadId);
 
+    // Ensured participants join the source ones, once each, so a key the
+    // source already lists (or that resolves to the same identity) is not
+    // added twice.
+    const onSource = new Set(bufferParticipants.map((p) => p.id.communicationUserId));
+    let ensuredHere = 0;
+    for (const key of ensure.get(legacyId) ?? []) {
+      const id = await getOrMintIdentity(key);
+      if (onSource.has(id)) continue;
+      onSource.add(id);
+      bufferParticipants.push({ id: { communicationUserId: id } });
+      ensuredHere++;
+    }
+
     // Participants are added before any message, so a thread that has already
     // delivered one has its participants in place.
     if (alreadySent === 0) {
+      stats.participantsEnsured += ensuredHere;
       const batchSize = 50;
       for (let i = 0; i < bufferParticipants.length; i += batchSize) {
         const pBatch = bufferParticipants.slice(i, i + batchSize);
@@ -252,6 +343,7 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     for await (const rec of source) {
       if (rec.kind === 'thread') {
         await flushThread();
+        seenThreads.add(rec.legacyThreadId);
         if (ledger.isDone(rec.legacyThreadId)) {
           // Already replayed end to end. Do not create it again.
           stats.threadsResumed++;
@@ -314,9 +406,12 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
       }
     }
     await flushThread();
+    reportUnseenEnsured();
     log(
       `Migrate apply completed. Threads: ${stats.threads}, ` +
-        `Participants: ${stats.participants}, Messages: ${stats.messages}, ` +
+        `Participants: ${stats.participants}` +
+        (stats.participantsEnsured ? ` (${stats.participantsEnsured} ensured)` : '') +
+        `, Messages: ${stats.messages}, ` +
         `Identities minted: ${stats.identitiesMinted}, Control skipped: ${stats.skipped}` +
         (stats.threadsResumed ? `, Threads already done: ${stats.threadsResumed}` : ''),
     );
