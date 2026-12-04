@@ -407,3 +407,75 @@ describe('migrateApply identity mapping', () => {
     expect(sentMessages[0]?.metadata?.originalSenderUserId).toBe('u-alice');
   });
 });
+
+describe('migrateApply --ensure-participants', () => {
+  const CS = 'endpoint=https://mock.communication.azure.com/;accesskey=mock';
+  const GUID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const T = '19:old@thread.v2';
+
+  beforeEach(() => {
+    createdUsers.length = 0;
+    createdThreads.length = 0;
+    addedParticipants.length = 0;
+    sentMessages.length = 0;
+  });
+
+  it('adds a person the source left off, once, reusing a seeded identity', async () => {
+    const ledger = ReplayLedger.ephemeral();
+    ledger.recordIdentity('u-host-sys', '8:acs:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa_host-sys');
+    const stats = await migrateApply({
+      connectionString: CS,
+      sourceStream: recs(fixture),
+      targetResourceGuid: GUID,
+      commit: true,
+      ledger,
+      // u-user is already a source participant; u-absent is not; u-host-sys is seeded.
+      ensureParticipants: new Map([[T, ['u-user', 'u-absent', 'u-host-sys']]]),
+    });
+
+    const ids = addedParticipants.map((p) => p.id.communicationUserId);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain(ledger.identities.get('u-absent'));
+    expect(ids).toContain('8:acs:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa_host-sys');
+    expect(stats.participants).toBe(4);
+    expect(stats.participantsEnsured).toBe(2);
+    expect(stats.ensuredThreadsNotInSource).toBe(0);
+  });
+
+  it('dry run counts ensured people the source lacks, and threads it never saw', async () => {
+    const ledger = ReplayLedger.ephemeral();
+    // Seeded so that the old ACS key and the user id resolve to one person.
+    ledger.recordIdentity('8:acs:old_user', '8:acs:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa_same');
+    ledger.recordIdentity('u-user', '8:acs:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa_same');
+    const stats = await migrateApply({
+      connectionString: CS,
+      sourceStream: recs(fixture),
+      targetResourceGuid: GUID,
+      ledger,
+      ensureParticipants: new Map([
+        [T, ['8:acs:old_user', 'u-absent']],
+        ['19:not-in-source@thread.v2', ['u-absent']],
+      ]),
+    });
+    expect(stats.participantsEnsured).toBe(1);
+    expect(stats.participants).toBe(3);
+    expect(stats.ensuredThreadsNotInSource).toBe(1);
+    expect(createdThreads).toHaveLength(0);
+  });
+});
+
+describe('parseEnsureParticipants', () => {
+  it('groups keys by thread and drops duplicate lines', async () => {
+    const { parseEnsureParticipants } = await import('../src/migrate/apply.ts');
+    const m = parseEnsureParticipants(
+      '{"legacyThreadId":"19:a","key":"u-1"}\n\n{"legacyThreadId":"19:a","key":"u-1"}\n{"legacyThreadId":"19:a","key":"u-2"}\n',
+    );
+    expect(m.get('19:a')).toEqual(['u-1', 'u-2']);
+  });
+
+  it('refuses the whole file on one bad line', async () => {
+    const { parseEnsureParticipants } = await import('../src/migrate/apply.ts');
+    expect(() => parseEnsureParticipants('{"legacyThreadId":"19:a","key":"u-1"}\n{"legacyThreadId":"19:a"}\n')).toThrow(/line 2/);
+    expect(() => parseEnsureParticipants('not json\n')).toThrow(/line 1/);
+  });
+});

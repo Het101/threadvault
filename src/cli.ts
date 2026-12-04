@@ -562,8 +562,12 @@ migrate
     '--state <path>',
     'replay ledger: minted identities and per-thread progress. Makes the replay resumable and is the only link between replayed threads and the people in them. Keep it.',
   )
+  .option(
+    '--ensure-participants <path>',
+    'JSONL of {"legacyThreadId","key"}: people who must be on a replayed thread even when the source left them off. key is a ledger key (our user id, or old ACS id).',
+  )
   .option('--commit', 'must be passed to write to ACS (otherwise dry-run)')
-  .action(async (opts: { fromJsonl?: string; fromMirror?: boolean; state?: string; commit?: boolean }) => {
+  .action(async (opts: { fromJsonl?: string; fromMirror?: boolean; state?: string; ensureParticipants?: string; commit?: boolean }) => {
     let db: PgClient | undefined;
     let ledger: ReplayLedgerType | undefined;
     try {
@@ -612,13 +616,17 @@ migrate
         );
       }
 
-      const { migrateApply } = await lazy.apply();
+      const { migrateApply, parseEnsureParticipants } = await lazy.apply();
+      const ensureParticipants = opts.ensureParticipants
+        ? parseEnsureParticipants((await import('node:fs')).readFileSync(opts.ensureParticipants, 'utf8'))
+        : undefined;
       await migrateApply({
         connectionString: cs,
         sourceStream,
         targetResourceGuid,
         commit: !!opts.commit,
         ledger,
+        ensureParticipants,
       });
     } catch (e) {
       logError(e instanceof Error ? e.message : String(e));

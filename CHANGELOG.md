@@ -20,6 +20,14 @@ changes may land in a minor release; they are always called out below.
   back, and a user who already holds a different identity on the target is
   reported as a conflict and left alone. Re-running reads as already done.
   Exits 1 when anything is left over.
+- `migrate apply --ensure-participants people.jsonl` adds people to a replayed
+  thread that the source left off, from lines of
+  `{"legacyThreadId", "key"}`. A provider that only added a person once they
+  spoke leaves a host that assumes everyone is present with `Forbidden` on the
+  first reply. Keys resolve through the ledger, so a seeded identity is
+  reused and nobody is added twice. The dry run counts them. Threads named in
+  the file but missing from the source are reported, and one malformed line
+  refuses the whole file.
 
 ## [0.11.0] - 2026-09-28
 
