@@ -63,3 +63,44 @@ describe('sourceJsonlFile bad paths', () => {
     await expect(run()).rejects.toThrow(/not a file:/);
   });
 });
+
+describe('sourceJsonlFile line endings', () => {
+  // JSON.stringify leaves U+2028 / U+2029 unescaped, and readline treats them
+  // as line breaks. A real estate had 508 messages split this way, which the
+  // replay would have dropped as "unparseable".
+  it('keeps a record whose text holds a Unicode line or paragraph separator', async () => {
+    const path = join(dir, 'separators.jsonl');
+    const msg: Rec = {
+      kind: 'message',
+      legacyThreadId: '19:t@thread.v2',
+      messageId: 'm-1',
+      type: 'text',
+      sequenceId: '1',
+      content: 'lorem\u2028ipsum\u2029dolor',
+      senderAcsId: '8:acs:a',
+      senderDisplayName: null,
+      ourSenderUserId: null,
+      createdOn: '2022-01-01T00:00:00.000Z',
+      editedOn: null,
+      deletedOn: null,
+      metadata: null,
+    };
+    async function* recs(): AsyncIterable<Rec> {
+      yield thread;
+      yield msg;
+    }
+    await sinkJsonl(recs(), path);
+    const out: Rec[] = [];
+    for await (const r of sourceJsonlFile(path)) out.push(r);
+    expect(out).toHaveLength(2);
+    expect(out[1]).toEqual(msg);
+  });
+
+  it('still reads CRLF files', async () => {
+    const path = join(dir, 'crlf.jsonl');
+    writeFileSync(path, `${JSON.stringify(thread)}\r\n${JSON.stringify(thread)}\r\n`, 'utf8');
+    const out: Rec[] = [];
+    for await (const r of sourceJsonlFile(path)) out.push(r);
+    expect(out).toHaveLength(2);
+  });
+});
