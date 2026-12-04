@@ -8,6 +8,14 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-04
+
+Minor: three features, no breaking change. Two of them close the gap between a
+replay and an app that can open it. `apply` copied the estate onto the new
+resource, but the host's rows still named the old one, and participants were
+only ever the source's. Both were dry-run against a real estate of 13,219 ACS
+threads before this release.
+
 ### Added
 
 - `doctor`'s text report ends with a link to [migration help](docs/migration-help.md)
@@ -793,6 +801,7 @@ happens when you hold it wrong.
 Initial release: `probe`, `doctor`, `mirror backfill`, `migrate extract`,
 `migrate rehearse`, `migrate apply`.
 
+[0.12.0]: https://github.com/Het101/threadvault/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Het101/threadvault/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/Het101/threadvault/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/Het101/threadvault/compare/v0.9.2...v0.10.0
