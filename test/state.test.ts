@@ -25,6 +25,20 @@ describe('ReplayLedger', () => {
     second.close();
   });
 
+  it('remembers a live migrator across runs, and forgets a retired one', () => {
+    const path = tmpPath();
+    const first = ReplayLedger.open(path);
+    first.recordMigrator('8:acs:m1');
+    first.close();
+    const second = ReplayLedger.open(path);
+    expect(second.migrator).toBe('8:acs:m1');
+    second.retireMigrator('8:acs:m1');
+    second.close();
+    const third = ReplayLedger.open(path);
+    expect(third.migrator).toBeNull();
+    third.close();
+  });
+
   it('keeps the latest progress for a thread written more than once', () => {
     const path = tmpPath();
     const l = ReplayLedger.open(path);

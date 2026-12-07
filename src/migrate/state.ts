@@ -14,7 +14,8 @@ export type ThreadProgress = {
 
 type Entry =
   | { t: 'identity'; old: string; new: string }
-  | { t: 'thread'; legacy: string; target: string; messages: number; done: boolean };
+  | { t: 'thread'; legacy: string; target: string; messages: number; done: boolean }
+  | { t: 'migrator'; id: string; retired?: boolean };
 
 /**
  * The append-only record of what a replay has already done.
@@ -37,6 +38,12 @@ type Entry =
 export class ReplayLedger {
   readonly identities = new Map<string, string>();
   readonly threads = new Map<string, ThreadProgress>();
+  /**
+   * The identity that created this replay's threads, while any of them is
+   * unfinished. Only a thread's members can add to it, so a re-run must finish
+   * a half-done thread as this identity, not as a fresh one.
+   */
+  migrator: string | null = null;
   private fd: number | null = null;
 
   /** In-memory only. Nothing is persisted; used when --state is not passed. */
@@ -86,6 +93,8 @@ export class ReplayLedger {
           messages: Number(entry.messages) || 0,
           done: !!entry.done,
         });
+      } else if (entry?.t === 'migrator' && entry.id) {
+        this.migrator = entry.retired ? null : entry.id;
       } else {
         skipped++;
       }
@@ -106,6 +115,22 @@ export class ReplayLedger {
   recordThread(legacyThreadId: string, progress: ThreadProgress): void {
     this.threads.set(legacyThreadId, progress);
     this.append({ t: 'thread', legacy: legacyThreadId, ...progress });
+  }
+
+  recordMigrator(id: string): void {
+    this.migrator = id;
+    this.append({ t: 'migrator', id });
+  }
+
+  retireMigrator(id: string): void {
+    this.migrator = null;
+    this.append({ t: 'migrator', id, retired: true });
+  }
+
+  unfinishedThreads(): number {
+    let n = 0;
+    for (const p of this.threads.values()) if (!p.done) n++;
+    return n;
   }
 
   /** Threads fully replayed already. Resuming must not touch these at all. */
