@@ -16,7 +16,21 @@ type BufferedMessage = {
   metadata: Record<string, string>;
   /** Target-resource identity to send as, if this sender was mapped. */
   senderAcsId: string | null;
+  createdOn: string;
+  sequenceId: string;
 };
+
+/**
+ * Oldest first. ACS lists a thread's messages newest first, so an extract holds
+ * them in that order, and a replay that kept it put every conversation upside
+ * down: hosts order by arrival, not by the original time in the metadata.
+ * Original time first, the source's sequence as the tie-break.
+ */
+function oldestFirst(a: BufferedMessage, b: BufferedMessage): number {
+  const t = Date.parse(a.createdOn) - Date.parse(b.createdOn);
+  if (t) return t;
+  return (Number(a.sequenceId) || 0) - (Number(b.sequenceId) || 0);
+}
 
 async function* refuseOmittedBodies(src: AsyncIterable<Rec>): AsyncGenerator<Rec> {
   for await (const rec of src) {
@@ -325,6 +339,9 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
 
     const onThread = new Set(bufferParticipants.map((p) => p.id.communicationUserId));
     let delivered = alreadySent;
+    // Sorted before slicing, so a resumed thread skips the same oldest
+    // messages it delivered first.
+    bufferMessages.sort(oldestFirst);
     for (const msg of bufferMessages.slice(alreadySent)) {
       // Send as the real sender where we have one on this thread, so the ACS
       // sender and the metadata agree. Sending everything as the migrator is
@@ -417,6 +434,8 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
           senderDisplayName: rec.senderDisplayName || undefined,
           metadata: replayMetadata(rec),
           senderAcsId: senderIdentity(ledger, rec),
+          createdOn: rec.createdOn,
+          sequenceId: rec.sequenceId,
         });
       }
     }
