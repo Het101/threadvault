@@ -173,6 +173,25 @@ describe('migrateApply regressions', () => {
     metadata: null,
   };
 
+  it('replays oldest first, though ACS lists and extracts newest first', async () => {
+    const m = fixture[3] as Extract<Rec, { kind: 'message' }>;
+    const newestFirst: Rec[] = [
+      fixture[0]!,
+      fixture[1]!,
+      fixture[2]!,
+      { ...m, messageId: 'm-3', sequenceId: '3', content: 'third', createdOn: '2022-01-01T12:02:00.000Z' },
+      { ...m, messageId: 'm-2', sequenceId: '2', content: 'second', createdOn: '2022-01-01T12:01:00.000Z' },
+      { ...m, messageId: 'm-1', sequenceId: '1', content: 'first', createdOn: '2022-01-01T12:00:00.000Z' },
+    ];
+    await migrateApply({
+      connectionString: 'endpoint=https://mock.communication.azure.com/;accesskey=mock',
+      sourceStream: recs(newestFirst),
+      targetResourceGuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      commit: true,
+    });
+    expect(sentMessages.map((x) => x.content)).toEqual(['first', 'second', 'third']);
+  });
+
   it('does not replay ACS control messages as empty text', async () => {
     const stats = await migrateApply({
       connectionString: 'endpoint=https://mock.communication.azure.com/;accesskey=mock',

@@ -8,6 +8,17 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- `migrate apply` replayed every conversation upside down. ACS lists a
+  thread's messages newest first, the extract keeps that order, and apply sent
+  them in it. Host apps order a thread by arrival, so the newest message showed
+  at the top even though each message kept its original time in the metadata.
+  Apply now sends each thread's messages oldest first: original time, then the
+  source sequence. On a real estate all 7,554 threads with more than one
+  message were affected. Threads already replayed need replaying again; the
+  extract itself is fine.
+
 ## [0.12.2] - 2026-12-07
 
 Patch: one fix, no breaking change. Ledgers written by older versions still
