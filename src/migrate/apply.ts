@@ -245,9 +245,20 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
   }
 
   const acs = createAcs(opts.connectionString);
-  const migrator = await acs.identity.createUser();
-  const migratorId = migrator.communicationUserId;
-  const migratorChat = await acs.chatFor(migratorId);
+  // A thread only accepts participants from its members, and the migrator
+  // created every thread. A re-run that minted a fresh migrator would be
+  // refused (403) on each thread an earlier run left half done, so reuse the
+  // one the ledger names.
+  const reused = ledger.migrator;
+  const migratorId = reused ?? (await acs.identity.createUser()).communicationUserId;
+  if (!reused) ledger.recordMigrator(migratorId);
+  const migratorChat = await acs.chatFor(migratorId).catch((e: unknown) => {
+    if (!reused) throw e;
+    throw new Error(
+      `the ledger's migrator ${reused} cannot be used, so its unfinished threads cannot be resumed`,
+      { cause: e },
+    );
+  });
 
   const getOrMintIdentity = async (key: string): Promise<string> => {
     const hit = ledger.identities.get(key);
@@ -337,7 +348,11 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     reset();
   };
 
-  log(`Starting replay as migrator ${migratorId}`);
+  log(
+    reused
+      ? `Resuming as migrator ${migratorId}, which created the unfinished threads`
+      : `Starting replay as migrator ${migratorId}`,
+  );
 
   try {
     for await (const rec of source) {
@@ -417,6 +432,12 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     );
     return stats;
   } finally {
-    await acs.identity.deleteUser(migrator).catch(() => undefined);
+    const unfinished = ledger.unfinishedThreads();
+    if (unfinished) {
+      log(`Keeping migrator ${migratorId}: a re-run needs it to finish ${unfinished} thread(s)`);
+    } else {
+      await acs.identity.deleteUser({ communicationUserId: migratorId }).catch(() => undefined);
+      ledger.retireMigrator(migratorId);
+    }
   }
 }

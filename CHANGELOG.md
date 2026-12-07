@@ -8,6 +8,21 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- `migrate apply` can now finish a thread that an earlier run left half done.
+  The migrator identity creates every target thread, and only a thread's
+  members can add to it, but each run minted a fresh migrator and deleted it
+  on exit. A re-run after a crash or a kill was therefore refused (403
+  Forbidden) on `addParticipants` for every half-done thread. The ledger now
+  records the migrator. A re-run reuses it, and it is deleted only once no
+  thread in the ledger is unfinished. Until then the run says it is keeping it.
+  Ledgers from older versions still load; they name no migrator, so a thread
+  they left half done still has to be cleaned up by hand.
+- If you split one ledger into copies to run several `apply` processes at
+  once, remove any `"t":"migrator"` line from the copies. Otherwise they share
+  one migrator, and the first process to finish deletes it.
+
 ## [0.12.1] - 2026-12-04
 
 Patch: one fix, no other change. Re-run `plan` on any extract that reported

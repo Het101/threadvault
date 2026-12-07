@@ -8,6 +8,7 @@ const createdThreads: Array<{ topic: string }> = [];
 const addedParticipants: Array<{ id: { communicationUserId: string }; displayName?: string }> = [];
 const sentMessages: Array<{ content: string; metadata?: Record<string, string> }> = [];
 const chatForCalls: string[] = [];
+const deletedUsers: string[] = [];
 
 vi.mock('../src/acs/client.ts', () => {
   return {
@@ -25,7 +26,9 @@ vi.mock('../src/acs/client.ts', () => {
             createdUsers.push(communicationUserId);
             return { communicationUserId };
           }),
-          deleteUser: vi.fn().mockResolvedValue(undefined),
+          deleteUser: vi.fn().mockImplementation(async (u: { communicationUserId: string }) => {
+            deletedUsers.push(u.communicationUserId);
+          }),
         },
         chatFor: vi.fn().mockImplementation((acsId: string) => {
           chatForCalls.push(acsId);
@@ -302,6 +305,56 @@ describe('migrateApply resume', () => {
     // Participants were already added by the earlier run.
     expect(addedParticipants).toHaveLength(0);
     expect(ledger.threads.get('19:old@thread.v2')?.done).toBe(true);
+  });
+
+  it('keeps the migrator when a run dies mid-thread, and the re-run finishes as it', async () => {
+    // Only a thread's members can add to it, and the migrator created it. A
+    // fresh migrator on the re-run was refused 403 on a real estate.
+    async function* diesAfterCreate(): AsyncIterable<Rec> {
+      yield fixture[0]!;
+      yield fixture[1]!;
+      throw new Error('process killed');
+    }
+    const ledger = ReplayLedger.ephemeral();
+    const opts = {
+      connectionString: 'endpoint=https://mock.communication.azure.com/;accesskey=mock',
+      targetResourceGuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      commit: true,
+      ledger,
+    };
+    chatForCalls.length = 0;
+    deletedUsers.length = 0;
+
+    await expect(migrateApply({ ...opts, sourceStream: diesAfterCreate() })).rejects.toThrow('process killed');
+    const first = createdUsers[0]!;
+    expect(ledger.migrator).toBe(first);
+    expect(deletedUsers).toEqual([]);
+
+    chatForCalls.length = 0;
+    createdUsers.length = 0;
+    await migrateApply({ ...opts, sourceStream: recs(fixture) });
+    expect(chatForCalls[0]).toBe(first);
+    // Only the patient the dead run never reached; no second migrator.
+    expect(createdUsers).toHaveLength(1);
+    expect(ledger.threads.get('19:old@thread.v2')?.done).toBe(true);
+    // Nothing left to resume, so now it goes.
+    expect(deletedUsers).toEqual([first]);
+    expect(ledger.migrator).toBeNull();
+  });
+
+  it('starts a fresh migrator once the last one was retired', async () => {
+    const ledger = ReplayLedger.ephemeral();
+    ledger.recordMigrator('8:acs:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa_gone');
+    ledger.retireMigrator('8:acs:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa_gone');
+    chatForCalls.length = 0;
+    await migrateApply({
+      connectionString: 'endpoint=https://mock.communication.azure.com/;accesskey=mock',
+      sourceStream: recs(fixture),
+      targetResourceGuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      commit: true,
+      ledger,
+    });
+    expect(chatForCalls[0]).toBe(createdUsers[0]);
   });
 
   it('counts already-done work in a dry run instead of promising to redo it', async () => {
