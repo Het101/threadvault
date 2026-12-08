@@ -8,6 +8,15 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- `migrate apply` could post a message twice. A send that failed in transit,
+  such as a timeout or a 5xx after ACS had stored it, was retried blind. Apply
+  now checks the thread's newest messages for the same `originalMessageId`
+  before a retry, and skips the send if the first attempt landed. One message
+  in 35,299 was duplicated this way on a real estate; `verify` reports it as a
+  `message-count` finding.
+
 ## [0.12.3] - 2026-12-07
 
 Patch: one fix, no breaking change. Replays made with earlier versions hold

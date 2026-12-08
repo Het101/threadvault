@@ -21,6 +21,26 @@ type BufferedMessage = {
 };
 
 /**
+ * Did a send that failed in transit land anyway? A timeout or a 5xx can come
+ * back after ACS stored the message, and a blind retry then posts it twice.
+ * Sends are serial per thread, so a landed copy is among the newest few.
+ */
+async function alreadyLanded(
+  client: {
+    listMessages(o?: { maxPageSize?: number }): AsyncIterable<{ metadata?: Record<string, string> }>;
+  },
+  originalMessageId: string | undefined,
+): Promise<boolean> {
+  if (!originalMessageId) return false;
+  let seen = 0;
+  for await (const m of client.listMessages({ maxPageSize: 10 })) {
+    if (m.metadata?.originalMessageId === originalMessageId) return true;
+    if (++seen >= 10) break;
+  }
+  return false;
+}
+
+/**
  * Oldest first. ACS lists a thread's messages newest first, so an extract holds
  * them in that order, and a replay that kept it put every conversation upside
  * down: hosts order by arrival, not by the original time in the metadata.
@@ -350,12 +370,15 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
       const client = asSender
         ? (await acs.chatFor(asSender)).getChatThreadClient(targetThreadId)
         : tc;
-      await withRetry(`sendMessage ${targetThreadId}`, () =>
-        client.sendMessage(
+      let attempted = false;
+      await withRetry(`sendMessage ${targetThreadId}`, async () => {
+        if (attempted && (await alreadyLanded(client, msg.metadata.originalMessageId))) return;
+        attempted = true;
+        await client.sendMessage(
           { content: msg.content },
           { senderDisplayName: msg.senderDisplayName, metadata: msg.metadata },
-        ),
-      );
+        );
+      });
       delivered++;
       stats.messages++;
       ledger.recordThread(legacyId, { target: targetThreadId, messages: delivered, done: false });
