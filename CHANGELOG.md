@@ -8,6 +8,10 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-08
+
+Patch: one fix, no breaking change. Nothing needs redoing.
+
 ### Fixed
 
 - `migrate apply` could post a message twice. A send that failed in transit,
@@ -862,6 +866,7 @@ happens when you hold it wrong.
 Initial release: `probe`, `doctor`, `mirror backfill`, `migrate extract`,
 `migrate rehearse`, `migrate apply`.
 
+[0.12.4]: https://github.com/Het101/threadvault/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/Het101/threadvault/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/Het101/threadvault/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/Het101/threadvault/compare/v0.12.0...v0.12.1
