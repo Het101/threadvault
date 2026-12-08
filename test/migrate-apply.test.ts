@@ -9,6 +9,8 @@ const addedParticipants: Array<{ id: { communicationUserId: string }; displayNam
 const sentMessages: Array<{ content: string; metadata?: Record<string, string> }> = [];
 const chatForCalls: string[] = [];
 const deletedUsers: string[] = [];
+/** Sends that store the message and then fail, as a timeout after ACS committed it does. */
+let landThenFail = 0;
 
 vi.mock('../src/acs/client.ts', () => {
   return {
@@ -43,8 +45,15 @@ vi.mock('../src/acs/client.ts', () => {
             }),
             sendMessage: vi.fn().mockImplementation(async (body: { content: string }, opts?: { metadata?: Record<string, string> }) => {
               sentMessages.push({ content: body.content, metadata: opts?.metadata });
+              if (landThenFail > 0) {
+                landThenFail--;
+                throw Object.assign(new Error('socket hang up'), { statusCode: 500 });
+              }
               return { id: `msg-${sentMessages.length}` };
             }),
+            listMessages: async function* () {
+              for (const m of [...sentMessages].reverse()) yield { metadata: m.metadata };
+            },
           }),
           });
         }),
@@ -146,6 +155,18 @@ describe('migrateApply', () => {
     expect(sentMessages[0]?.metadata?.originalCreatedOn).toBe('2022-01-01T12:00:00.000Z');
     expect(sentMessages[0]?.metadata?.replayed).toBe('true');
     expect(sentMessages[0]?.metadata?.originalSenderAcsId).toBe('8:acs:old_user');
+  });
+
+  it('does not send a message twice when a failed send had landed', async () => {
+    landThenFail = 1;
+    const stats = await migrateApply({
+      connectionString: 'endpoint=https://mock.communication.azure.com/;accesskey=mock',
+      sourceStream: recs(fixture),
+      targetResourceGuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      commit: true,
+    });
+    expect(sentMessages).toHaveLength(1);
+    expect(stats.messages).toBe(1);
   });
 });
 
