@@ -366,7 +366,26 @@ It walks the replayed threads and compares message counts, participant counts, a
 
 Read-only, and never reads a message body: every check runs on counts and metadata. Exit code `0` if the estate matches, `1` if it does not, so it can gate a cutover.
 
-**The full migration is then:** `extract` → `plan` → `rehearse` → `apply` → `verify`. Nothing in that chain asks you to trust it.
+### Point your app at it
+
+Until your own rows change, the app still opens the old threads with the old identities. `writeback` reads the ledger and updates two columns, named in the `host:` section of `threadvault.yml`: each thread row's external id, and each user's ACS id.
+
+```bash
+export DATABASE_URL='…'            # the HOST application database
+threadvault migrate writeback --state replay.jsonl
+threadvault migrate writeback --state replay.jsonl --commit --clear-stale
+```
+
+The dry run reports exactly what `--commit` will do, and everything happens in one transaction. Two cases are left alone and reported:
+
+- **Conflict:** a user who already holds a different identity on the target. That identity is in other threads there, and overwriting it would lock them out. Seed the ledger with it and replay instead.
+- **Unfinished:** a thread the ledger has not finished. Pointing the app at it shows a conversation with messages missing.
+
+**Stale** users still hold an identity from another resource and get nothing from the ledger. They are usually people with no thread to replay, so nothing was minted for them. Their chat will not open on the target, and an app that only mints when the column is empty never fixes it. `--clear-stale` sets their ACS id to NULL in the same transaction, so the app mints a new one on first use.
+
+Running it again after a commit reports everything as already done.
+
+**The full migration is then:** `extract` → `plan` → `rehearse` → `apply` → `verify` → `writeback`. Nothing in that chain asks you to trust it.
 
 ## Safety model
 
@@ -434,6 +453,7 @@ the safe first thing to run on an extract from someone else's machine.
 | `PG_SSL_NO_VERIFY` | `false` | Skips TLS certificate verification for remote Postgres. An escape hatch for a private CA. Leave it off — that connection carries credentials and message bodies. |
 | `PG_HOST_OVERRIDE` | — | `host=address` pairs, comma-separated, for pinned DNS. |
 | `PG_CONNECT_ATTEMPTS` | `5` | Connection retries, with backoff. |
+| `PG_STATEMENT_TIMEOUT_MS` | `120000` | Per-statement limit on every Postgres connection. `0` turns it off. |
 
 Threadvault never prints the value of any of these. Access keys and database
 passwords are stripped from every log line, error message and `--json` payload.

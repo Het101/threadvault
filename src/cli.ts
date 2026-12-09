@@ -769,8 +769,9 @@ migrate
   .requiredOption('--state <path>', 'the replay ledger written by migrate apply')
   .option('--config <path>', 'path to threadvault.yml describing the host tables')
   .option('--commit', 'must be passed to write to the host database (otherwise dry-run)')
+  .option('--clear-stale', "with --commit: set users left on another resource's identity to NULL, so the app mints a new one")
   .option('--json', 'print the report as JSON')
-  .action(async (opts: { state: string; config?: string; commit?: boolean; json?: boolean }) => {
+  .action(async (opts: { state: string; config?: string; commit?: boolean; clearStale?: boolean; json?: boolean }) => {
     let db: PgClient | undefined;
     let ledger: ReplayLedgerType | undefined;
     try {
@@ -798,6 +799,7 @@ migrate
         host,
         ledger,
         commit: !!opts.commit,
+        clearStale: !!opts.clearStale,
         expectResource: (await acsExpectResource()) || undefined,
       });
       if (opts.json) logJson(report);

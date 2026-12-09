@@ -6,6 +6,7 @@ import {
   resolveOriginalSenderUserId,
   resolveSentAt,
 } from '../src/acs/identity.ts';
+import { connectionStringProblem } from '../src/acs/client.ts';
 
 const RESOURCE = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const OTHER = '11111111-2222-3333-4444-555555555555';
@@ -92,8 +93,7 @@ describe('resolveOriginalSenderUserId', () => {
 });
 
 describe('connectionStringProblem', () => {
-  it('names the shell-quoting trap, which is what actually happens', async () => {
-    const { connectionStringProblem } = await import('../src/acs/client.ts');
+  it('names the shell-quoting trap, which is what actually happens', () => {
     // An unquoted `export X=endpoint=...;accesskey=...` in bash ends the
     // command at the ';', leaving exactly this.
     const truncated = 'endpoint=https://example.communication.azure.com/';
@@ -101,8 +101,7 @@ describe('connectionStringProblem', () => {
     expect(connectionStringProblem(truncated)).toMatch(/quote it/);
   });
 
-  it('accepts a complete connection string and rejects an empty one', async () => {
-    const { connectionStringProblem } = await import('../src/acs/client.ts');
+  it('accepts a complete connection string and rejects an empty one', () => {
     expect(
       connectionStringProblem('endpoint=https://example.communication.azure.com/;accesskey=abc'),
     ).toBeNull();

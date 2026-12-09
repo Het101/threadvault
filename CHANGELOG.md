@@ -8,6 +8,26 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- `migrate writeback` timed out on a real estate. It matched ledger entries to
+  host rows with one `key = old OR value = new` join, which Postgres cannot
+  hash, so it compared every entry with every row: 4.5 minutes for 24,000
+  entries against 20,000 users, past the 2-minute statement timeout, so nothing
+  was written. It now runs two equality joins and takes about a second.
+  Results are the same.
+
+### Added
+
+- `migrate writeback` reports **stale** users: those still holding an identity
+  from another resource that the ledger does not replace, usually people with
+  no thread to replay. Their chat will not open on the target. With `--commit`,
+  `--clear-stale` sets their ACS id to NULL in the same transaction, so the app
+  mints a new one. Stale users that are not cleared make the exit code 1.
+- `PG_STATEMENT_TIMEOUT_MS` sets the per-statement limit; `0` turns it off.
+  It was fixed at 2 minutes, which is still the default.
+- The README documents `migrate writeback`.
+
 ## [0.12.4] - 2026-12-08
 
 Patch: one fix, no breaking change. Nothing needs redoing.
