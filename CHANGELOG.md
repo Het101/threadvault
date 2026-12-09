@@ -8,6 +8,10 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
+Minor: writeback no longer times out, and it can clear stale identities. It fails its exit code on stale users it does not clear; nothing else changes behaviour, and nothing needs redoing.
+
 ### Fixed
 
 - `migrate writeback` timed out on a real estate. It matched ledger entries to
@@ -886,6 +890,7 @@ happens when you hold it wrong.
 Initial release: `probe`, `doctor`, `mirror backfill`, `migrate extract`,
 `migrate rehearse`, `migrate apply`.
 
+[0.13.0]: https://github.com/Het101/threadvault/compare/v0.12.4...v0.13.0
 [0.12.4]: https://github.com/Het101/threadvault/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/Het101/threadvault/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/Het101/threadvault/compare/v0.12.1...v0.12.2
