@@ -41,7 +41,8 @@ export type WritebackSide = {
 export type WritebackReport = {
   commit: boolean;
   targetResourceGuid: string | null;
-  users: WritebackSide & { conflicts: string[] };
+  /** Other-resource identities the writeback leaves behind; staleCleared of them set to NULL. */
+  users: WritebackSide & { conflicts: string[]; stale: string[]; staleCleared: number };
   threads: WritebackSide & { unfinished: string[] };
 };
 
@@ -84,12 +85,17 @@ async function side(
   const keys = pairs.map((p) => p[0]);
   const vals = pairs.map((p) => p[1]);
   // Match on the old key or on the new value, so a re-run after a commit
-  // reads as done rather than as every row having vanished.
+  // reads as done rather than as every row having vanished. Two equality joins,
+  // not one `ON key = k OR val = n`: Postgres cannot hash an OR join, so that
+  // form compares every ledger entry with every row (4.5 min for 24k x 20k,
+  // past the statement timeout; this form takes under a second).
+  const key = `t.${qid(keyCol)}::text`;
+  const val = `t.${qid(valCol)}::text`;
+  const from = `FROM unnest($1::text[], $2::text[]) AS m(k, n) JOIN ${qid(table)} t`;
   const { rows } = await db.query<Row>(
-    `SELECT m.k, m.n, t.${qid(valCol)}::text AS cur
-       FROM unnest($1::text[], $2::text[]) AS m(k, n)
-       JOIN ${qid(table)} t
-         ON t.${qid(keyCol)}::text = m.k OR t.${qid(valCol)}::text = m.n`,
+    `SELECT m.k, m.n, ${val} AS cur ${from} ON ${key} = m.k
+     UNION ALL
+     SELECT m.k, m.n, ${val} AS cur ${from} ON ${val} = m.n WHERE ${key} IS DISTINCT FROM m.k`,
     [keys, vals],
   );
 
@@ -122,11 +128,43 @@ async function side(
   return out;
 }
 
+/**
+ * Users whose identity is on another resource and whom this writeback does not
+ * move: a person with no thread to replay gets nothing minted, so they keep the
+ * old resource's id. An app that only mints when the column is empty then hands
+ * that dead id to the target forever, and their chat never opens. Cleared to
+ * NULL, the app mints a fresh one on first use.
+ */
+async function staleUsers(
+  db: PgClient,
+  host: HostMapping,
+  guid: string,
+  ledgerUserIds: string[],
+  ledgerOldAcsIds: string[],
+  clear: boolean,
+): Promise<{ ids: string[]; cleared: number }> {
+  const id = `t.${qid(host.usersIdColumn)}::text`;
+  const acsId = `t.${qid(host.usersAcsIdColumn)}::text`;
+  const where = `${acsId} ~* '^8:acs:[0-9a-f-]{36}_' AND lower(substr(${acsId}, 7, 36)) <> $1
+     AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) u(k) WHERE u.k = ${id})
+     AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) o(k) WHERE o.k = ${acsId})`;
+  const params = [guid, ledgerUserIds, ledgerOldAcsIds];
+  const { rows } = await db.query<{ id: string }>(
+    `SELECT ${id} AS id FROM ${qid(host.usersTable)} t WHERE ${where}`,
+    params,
+  );
+  if (!clear || !rows.length) return { ids: rows.map((r) => r.id), cleared: 0 };
+  const res = await db.query(`UPDATE ${qid(host.usersTable)} t SET ${qid(host.usersAcsIdColumn)} = NULL WHERE ${where}`, params);
+  return { ids: rows.map((r) => r.id), cleared: res.rowCount ?? 0 };
+}
+
 export async function migrateWriteback(opts: {
   db: PgClient;
   host: HostMapping;
   ledger: ReplayLedger;
   commit: boolean;
+  /** With commit: set stale other-resource identities to NULL. */
+  clearStale?: boolean;
   /** ACS_EXPECT_RESOURCE, when set: must agree with the ledger. */
   expectResource?: string;
 }): Promise<WritebackReport> {
@@ -164,6 +202,9 @@ export async function migrateWriteback(opts: {
     const a = await side(db, host.usersTable, host.usersIdColumn, host.usersAcsIdColumn, byUserId, commit, onTarget);
     const b = await side(db, host.usersTable, host.usersAcsIdColumn, host.usersAcsIdColumn, byOldAcsId, commit, onTarget);
     const t = await side(db, host.threadsTable, host.threadsExternalIdColumn, host.threadsExternalIdColumn, threadPairs, commit);
+    const stale = guid
+      ? await staleUsers(db, host, guid, byUserId.map((p) => p[0]), byOldAcsId.map((p) => p[0]), commit && !!opts.clearStale)
+      : { ids: [], cleared: 0 };
     if (commit) await db.query('COMMIT');
 
     return {
@@ -175,6 +216,8 @@ export async function migrateWriteback(opts: {
         alreadyDone: a.alreadyDone + b.alreadyDone,
         unmatched: [...a.unmatched, ...b.unmatched],
         conflicts: [...a.conflicts, ...b.conflicts],
+        stale: stale.ids,
+        staleCleared: stale.cleared,
       },
       threads: { ...t, unfinished },
     };
@@ -185,7 +228,12 @@ export async function migrateWriteback(opts: {
 }
 
 export function writebackExitCode(r: WritebackReport): number {
-  const left = r.users.unmatched.length + r.users.conflicts.length + r.threads.unmatched.length + r.threads.unfinished.length;
+  const left =
+    r.users.unmatched.length +
+    r.users.conflicts.length +
+    r.users.stale.length - r.users.staleCleared +
+    r.threads.unmatched.length +
+    r.threads.unfinished.length;
   return left ? 1 : 0;
 }
 
@@ -205,6 +253,16 @@ export function formatWriteback(r: WritebackReport): string {
       '    overwriting would lock them out of the threads that identity is already in. Seed the ledger',
       '    with their existing identity and re-run apply, so the replay uses it.',
       ...sample(r.users.conflicts),
+    );
+  }
+  if (r.users.staleCleared) {
+    lines.push(`  cleared ${r.users.staleCleared} stale identity(ies) from another resource; the app mints new ones on next use.`);
+  } else if (r.users.stale.length) {
+    lines.push(
+      `  STALE ${r.users.stale.length} user(s) keep an identity from another resource that this writeback does not replace.`,
+      '    Their chat will not open on the target. Pass --clear-stale (with --commit) to set it to NULL,',
+      '    so the app mints a new one on next use.',
+      ...sample(r.users.stale),
     );
   }
   if (r.users.unmatched.length) {

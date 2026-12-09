@@ -49,6 +49,15 @@ type PgConfig = {
   ssl: false | { rejectUnauthorized: boolean; servername?: string };
 };
 
+/** PG_STATEMENT_TIMEOUT_MS: per-statement limit; 0 turns it off. Default 2 minutes. */
+export function statementTimeoutMs(): number {
+  const raw = process.env.PG_STATEMENT_TIMEOUT_MS;
+  if (raw === undefined || raw === '') return 120_000;
+  const ms = Number(raw);
+  if (!Number.isInteger(ms) || ms < 0) throw new Error(`PG_STATEMENT_TIMEOUT_MS must be a whole number of milliseconds, got "${raw}"`);
+  return ms;
+}
+
 export async function pgConfigFor(url: string): Promise<PgConfig> {
   const u = new URL(url);
   const host = u.hostname;
@@ -59,7 +68,7 @@ export async function pgConfigFor(url: string): Promise<PgConfig> {
     host: await resolveOnce(host),
     port: Number(u.port || 5432),
     database: decodeURIComponent(u.pathname.replace(/^\//, '')),
-    statement_timeout: 120_000,
+    statement_timeout: statementTimeoutMs(),
     ssl: tls === false ? false : { ...tls, servername: host },
   };
 }
