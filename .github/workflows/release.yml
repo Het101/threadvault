@@ -101,8 +101,18 @@ jobs:
           mkdir -p /tmp/verify && cd /tmp/verify
           npm init -y > /dev/null
           npm install "$GITHUB_WORKSPACE"/threadvault-*.tgz
-          ./node_modules/.bin/threadvault --version
-          ./node_modules/.bin/threadvault migrate verify --help > /dev/null
+          # Check the output, not the exit code: a bin that never reaches the CLI
+          # exits 0 having printed nothing, and that shipped in 0.7.0 to 0.13.0.
+          want="$(node -p "require('$GITHUB_WORKSPACE/package.json').version")"
+          got="$(./node_modules/.bin/threadvault --version)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::installed bin printed '$got' for --version, expected $want"
+            exit 1
+          fi
+          ./node_modules/.bin/threadvault migrate verify --help | grep -q '^Usage:' || {
+            echo "::error::installed bin printed no help for migrate verify"
+            exit 1
+          }
           echo "installed bin works"
 
       # Stage rather than publish. CI can prepare a release but cannot hand it

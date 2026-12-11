@@ -8,6 +8,19 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux and macOS, `threadvault` did nothing. npm runs it through the symlink
+  `node_modules/.bin/threadvault`, and the check that the CLI was the program
+  being run compared the link's path with the real file's, so they never
+  matched: every command exited 0 having printed nothing. A `doctor` run gating
+  a deploy on its exit code passed without checking anything. Windows was not
+  affected, because npm's `.cmd` shim passes the real path. Broken since 0.7.0;
+  `node node_modules/threadvault/dist/cli.js` worked throughout.
+- The release workflow's install smoke test checked only exit codes, which is
+  why it passed. It now checks that `--version` prints the version and that
+  help prints.
+
 ## [0.13.0] - 2026-12-09
 
 Minor: writeback no longer times out, and it can clear stale identities. It fails its exit code on stale users it does not clear; nothing else changes behaviour, and nothing needs redoing.
