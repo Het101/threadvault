@@ -4,6 +4,11 @@ export default defineConfig({
   test: {
     include: ['test/**/*.test.ts'],
     environment: 'node',
+    // Several tests reset modules and re-import the Azure SDK inside the test,
+    // which takes 1-5 s cold on Windows when every file runs at once, as the
+    // pre-commit hook does. The 5 s default failed commits at random; nothing
+    // here legitimately takes longer than a second warm.
+    testTimeout: 20_000,
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],

@@ -1,6 +1,7 @@
 import { config as loadDotenv } from 'dotenv';
 import { Command } from 'commander';
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 // The version was a literal in the .version() call below and drifted from
@@ -824,12 +825,25 @@ migrate
  */
 export { program };
 
+/**
+ * True when `argv1` is this file, also when reached through a link. npm runs a
+ * Linux or macOS install through the symlink `node_modules/.bin/threadvault`,
+ * and Node resolves links for `import.meta.url` but not for argv[1]: comparing
+ * the two as written made every such install exit 0 having done nothing, so a
+ * `doctor` gate passed without running a single check.
+ */
+export function isEntrypoint(argv1: string | undefined, moduleUrl: string): boolean {
+  if (!argv1) return false;
+  try {
+    return realpathSync(argv1) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
 // Parse only when this file is the program being run. Without the guard,
 // importing it in a test would consume the test runner argv and exit.
-const invokedDirectly =
-  !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-
-if (invokedDirectly) {
+if (isEntrypoint(process.argv[1], import.meta.url)) {
   program.parseAsync(process.argv).catch((e: unknown) => {
     logError(e instanceof Error ? e.message : String(e));
     process.exit(2);

@@ -1,8 +1,9 @@
 import { describe, expect, it, vi, beforeEach, afterAll } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import type * as LogModule from '../src/log.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 /**
  * Drives the real commander program, the way a user does.
@@ -113,7 +114,7 @@ vi.mock('../src/acs/client.ts', () => ({
 
 let lastMetadata: Record<string, string> = {};
 
-const { program } = await import('../src/cli.ts');
+const { program, isEntrypoint } = await import('../src/cli.ts');
 
 /** Runs the CLI and returns what a user would have seen, plus the exit code. */
 async function run(...argv: string[]): Promise<{ out: string; err: string; code: number }> {
@@ -411,5 +412,23 @@ describe('the resource guard holds at the CLI boundary', () => {
     const r = await run('migrate', 'rehearse', '--mint');
     expect(r.code).toBe(2);
     expect(r.err).toMatch(/mismatch/i);
+  });
+});
+
+describe('isEntrypoint', () => {
+  it('runs when started through a symlink, as npm does on Linux and macOS', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tv-entry-'));
+    const real = join(dir, 'cli.js');
+    writeFileSync(real, '');
+    const url = pathToFileURL(real).href;
+    expect(isEntrypoint(real, url)).toBe(true);
+    expect(isEntrypoint(join(dir, 'other.js'), url)).toBe(false);
+    expect(isEntrypoint(undefined, url)).toBe(false);
+    try {
+      symlinkSync(real, join(dir, 'threadvault'));
+    } catch {
+      return; // Windows without symlink rights; CI runs Linux
+    }
+    expect(isEntrypoint(join(dir, 'threadvault'), url)).toBe(true);
   });
 });
