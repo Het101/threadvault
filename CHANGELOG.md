@@ -8,6 +8,10 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-11
+
+Patch: the CLI runs on Linux and macOS again. No other behaviour changes. Anyone who gated on a `threadvault` exit code on Linux or macOS since 0.7.0 should re-run it.
+
 ### Fixed
 
 - On Linux and macOS, `threadvault` did nothing. npm runs it through the symlink
@@ -903,6 +907,7 @@ happens when you hold it wrong.
 Initial release: `probe`, `doctor`, `mirror backfill`, `migrate extract`,
 `migrate rehearse`, `migrate apply`.
 
+[0.13.1]: https://github.com/Het101/threadvault/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/Het101/threadvault/compare/v0.12.4...v0.13.0
 [0.12.4]: https://github.com/Het101/threadvault/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/Het101/threadvault/compare/v0.12.2...v0.12.3
