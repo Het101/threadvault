@@ -24,7 +24,7 @@
 > From **23 October 2026**, new customers can no longer sign up for the
 > retiring services.
 >
-> **[What this means, and how to get your history out →](docs/acs-chat-retirement.md)**
+> **[What this means, and how to get your history out →](https://github.com/Het101/threadvault/blob/main/docs/acs-chat-retirement.md)**
 
 **Your Azure Communication Services chat resource should be disposable. Right now it isn't.**
 
@@ -56,9 +56,9 @@ Mirror once and ACS becomes a cache. Every message lands in **your** database un
 >
 > Every rule below is a scar from that week. `doctor` exists to find these five things before they find you.
 >
-> **The full write-up, including what we got wrong and what to do if it is happening to you right now: [post-mortem](docs/postmortem-acs-chat-migration.md).**
+> **The full write-up, including what we got wrong and what to do if it is happening to you right now: [post-mortem](https://github.com/Het101/threadvault/blob/main/docs/postmortem-acs-chat-migration.md).**
 
-**Rather not do the migration yourself?** It is available as a fixed-price job, from audit to a signed-off `verify` report. [Migration help →](docs/migration-help.md)
+**Rather not do the migration yourself?** It is available as a fixed-price job, from audit to a signed-off `verify` report. [Migration help →](https://github.com/Het101/threadvault/blob/main/docs/migration-help.md)
 
 ---
 
@@ -109,17 +109,16 @@ That's it. ACS is now disposable.
 | `probe` | Mints one throwaway identity to discover the resource GUID. Prints host + GUID, never the key. | Not your data. Mints and deletes one throwaway identity\* |
 | `doctor` | Audits ACS + your database for the five failure modes below. | Not your data. Mints and deletes one throwaway identity\* |
 | `mirror backfill` | Copies threads, participants, and messages into Postgres. Reads ACS, or Twilio Conversations with `--from-twilio`. | Only with `--commit` |
-| `migrate extract` | Exports ACS chat history to a portable JSONL file. | No — read-only |
-| `migrate plan` | Inspects a dump and flags every gap before you replay. | No — read-only |
-| `migrate rehearse` | Writes one synthetic thread, asserts four durability goals, deletes it. | Yes (target resource) |
-| `migrate apply` | Replays a dump onto a new ACS resource. Resumable. | Your data: only with `--commit`. Probes the target either way\* |
-| `migrate verify` | Reads the replayed estate back and proves it matches the source. | Not your data. Mints and deletes one reader unless `--reader-acs-id` is given\* |
+| `migrate extract` | Exports source chat history. | Writes a local dump and leaves ACS unchanged. |
+| `migrate remap` | Maps host IDs, folds aliases, ensures members and seeds existing identities. | Creates a local dump and appends seeds only with `--commit`. |
+| `migrate plan` | Inspects a dump or compares a pass with the ledger. | Read-only. |
+| `migrate rehearse` | Exercises a synthetic thread on the target. | Writes immediately and cleans up the thread unless you specify `--keep`. |
+| `migrate apply` | Replays threads and resumes from a ledger. | Writes chat history only with `--commit`. Probes the target either way. |
+| `migrate verify` | Checks target membership, replay metadata, counts and optional message order. | Reads through existing members. |
+| `migrate reattribute` | Fills missing host sender UUIDs on replayed posts. | Updates ACS metadata only with `--commit`. |
+| `migrate writeback` | Updates host user and thread identifiers from the ledger. | Updates Postgres only with `--commit`. |
 
-**Every write is a dry run until you pass `--commit`.** The dry run walks the entire source and reports exactly what the real run would do — it never opens a write path.
-
-\* ACS offers no way to ask which resource a connection string belongs to. The only way to find out is to mint an identity and read the GUID out of it. So `probe`, `doctor`, `verify` and `apply` each create one and delete it immediately — `apply` does this even on a dry run, because confirming you are pointed at the intended resource is the whole point of the guard.
-
-Nothing else is touched by any of them: no thread, message or participant is created, changed or removed, and no message body is ever read. `doctor --no-acs` does not contact ACS at all, and `migrate plan` never does.
+\* To discover the resource GUID, `probe`, ACS-enabled `doctor` and `migrate apply` create and delete a temporary identity. This includes apply previews. Neither `doctor --no-acs` nor `migrate plan` contacts ACS.
 
 ## The five failure modes `doctor` catches
 
@@ -326,15 +325,112 @@ threadvault migrate apply --from-jsonl dump.jsonl --state replay.jsonl --commit
 ```console
 $ threadvault migrate apply --from-jsonl dump.jsonl --state replay.jsonl --commit
 Resuming from replay.jsonl: 1962 identit(ies), 4981 thread(s) already replayed
-Skipping thread 19:… — already replayed
-Flushing thread 19:… to target 19:… (resuming after 3 message(s))
+...
 ```
 
-Run the dry run with the same `--state` first and it will tell you exactly how much is left rather than how much there is.
+Preview with the same `--state` before committing. An ordinary preview skips finished threads. Use an incremental plan for message-level comparisons.
 
 It is append-only on purpose: rewriting a whole state file after every thread is O(n) per thread and O(n²) over an estate, and a crash that truncates the last line costs one record instead of the whole ledger.
 
 Back the file up, and use it to update your own user rows once the replay lands.
+
+### Incremental passes
+
+1. **Run the first pass.** Record the UTC time immediately before you start the full source extract. Save it as `WATERMARK`. If you use [host remapping](#optional-host-remap), remap the dump before planning and use the mapped file for every later step in this pass. Include a durable target member on every thread through remap or `--ensure-participants`. Save that member's target ACS ID as `ADMIN`. Review the plan, switch to the target connection and set `ACS_EXPECT_RESOURCE` to the target GUID. Run apply without `--commit`, review the summary, then commit and verify. Keep the same ledger for every pass.
+
+   ```bash
+   threadvault migrate extract --reader-acs-id "$READER" --out full.jsonl.gz
+   threadvault migrate plan --from-jsonl full.jsonl.gz
+   # Switch to the target connection and set ACS_EXPECT_RESOURCE before apply.
+   threadvault migrate apply --from-jsonl full.jsonl.gz --state replay.jsonl --workers 8
+   threadvault migrate apply --from-jsonl full.jsonl.gz --state replay.jsonl --workers 8 --commit
+   threadvault migrate verify --from-jsonl full.jsonl.gz --state replay.jsonl --order-sample 400
+   ```
+
+2. **Catch up while the source is live.** Switch back to the source connection. Record the new start time before extracting. Use the previous watermark and include any new host threads with no activity in `quiet.txt`. Omit `--also-thread-ids` if there are none. Remap again if needed. Review the incremental plan and switch back to the target for apply and verify. Advance the watermark to the new start time only after you have accounted for extraction errors and verified this pass. Use fresh filenames each time.
+
+   ```bash
+   threadvault migrate extract --reader-acs-id "$READER" --out delta.jsonl.gz \
+     --changed-since "$WATERMARK" --margin 3600 --also-thread-ids quiet.txt
+   threadvault migrate plan --from-jsonl delta.jsonl.gz --incremental --state replay.jsonl
+   # Switch back to the target and check ACS_EXPECT_RESOURCE.
+   threadvault migrate apply --from-jsonl delta.jsonl.gz --incremental --state replay.jsonl \
+     --admin-acs-id "$ADMIN" --workers 8
+   # Review the dry run before committing.
+   threadvault migrate apply --from-jsonl delta.jsonl.gz --incremental --state replay.jsonl \
+     --admin-acs-id "$ADMIN" --workers 8 --commit
+   threadvault migrate verify --from-jsonl delta.jsonl.gz --state replay.jsonl --order-sample 400
+   ```
+
+3. **Run the final pass at freeze.** Stop source writes and wait for the last host import. Take a fresh full extract without activity filters. Reconcile the thread inventory against the host and the ledger. Remap with the final host mappings. Repeat step 2 from the incremental plan onward using the full file and the original ledger. Verify the whole file without a thread filter. Review the [findings](#verification-findings), then [preview and commit writeback](#point-your-app-at-it) before switching traffic. Repeat the writeback preview to confirm that no intended updates remain.
+
+#### Caveats
+
+- Each selected thread must contain its complete history. The activity filter selects threads, not individual messages. It can miss edits, deletions and quiet threads. A thread absent from a filtered dump is outside the comparison.
+- Use one writer per ledger and keep input files unchanged during a run. Workers share one migrator and ledger. A stable hash of the source thread ID assigns work to serial queues. A failed worker leaves other workers' checkpoints intact. You can change the worker count on retry.
+- The plan reports unchanged threads, grown threads, new messages on grown threads, new threads, prefix mismatches, shrunk threads and unverified prefixes. Older ledgers with only counts cannot prove which IDs arrived. Apply reads target replay metadata to check those counts and saves recovered IDs on commit.
+- Apply skips finished threads unless you specify `--incremental`. A changed prefix or shorter history blocks incremental apply. Forcing a pass only appends unseen IDs. It cannot remove or reorder history, and edits under an existing ID are invisible to this comparison. A backfill can therefore cause an order finding.
+- Pass the same `--ensure-participants` file to apply and verify if you used one. A resumed thread restores missing senders and ensured members. It does not synchronize every roster change: someone added to a source thread since the last pass is not added on the target until they send a message, unless an ensure rule names them.
+- Back up the ledger with each dump. A remote send and a local checkpoint cannot be committed atomically, so a run killed in between leaves the target one message ahead of the ledger. Apply handles this: before resuming an unfinished thread it checks the newest target messages for the next pending original message ID and records it instead of sending it again. A count-only ledger that is behind the target is resumed from the target's replay IDs. A target that is behind the ledger is refused, naming the thread.
+- Dumps, remapped files and ID lists stream gzip when the path ends in `.gz`. The ledger must be a plain `.jsonl` file for any command that writes to it (`apply`, `remap --commit`, `writeback`): a torn final gzip member would make the whole ledger unreadable, while a torn plain line costs one record. A compressed copy can still be read by `plan`, `verify` and `reattribute`. The ledger, ID files and ensure files load into memory.
+
+### Optional host remap
+
+The existing mirror remap is unchanged. For a portable file, configure a
+trusted `threadvault.yml` and a read-only host account. Example using
+illustrative views with column aliases expected by the command:
+
+```yaml
+remap:
+  mapTsv: mapping.tsv
+  systemQuery: SELECT user_id::text AS key, target_id AS acs FROM system_identity
+  foldIds: []
+  dropIds: []
+  ensureSystem: true
+  ensureQuery: SELECT legacy_id AS thread, subject_id::text AS key FROM subjects
+  seedQuery: SELECT user_id::text AS key, target_id AS acs FROM target_identities
+```
+
+`mapTsv` is headerless old ACS ID, tab, host UUID. Alternatively use
+`mapQuery` returning `acs` and `key`. Use full IDs and trusted single SELECTs.
+`systemQuery` returns exactly one target identity. Optional `foldDisplayName`
+matches a participant label exactly within a thread. Folded participants take
+the system key. Messages from a folded author are sent as the system identity
+with no host sender, so they show as the system user in the host app. The
+original author's ACS ID stays in `originalSenderAcsId`. When you later map
+that person (remove them from `foldIds` and add them to the map), verify
+reports their earlier messages as `sender-mapped-after-replay` and
+`migrate reattribute` can name them. Drop IDs omit participant rows only. Ensure rules materialize
+participants in the output. Seed queries must select only the intended
+target. Set `ACS_EXPECT_RESOURCE` for seed validation and `DATABASE_URL`
+for queries. No ACS call is needed for remap.
+
+```sh
+threadvault migrate remap --from-jsonl dump.jsonl.gz --out mapped.jsonl.gz \
+  --state replay.jsonl --seed-from-db --json
+# Repeat with --commit to create a fresh output and append seeds.
+```
+
+Use that mapped file consistently for plan, apply and verify. Remap dry runs
+stage mappings in memory. Commit checks the existing ledger for conflicts.
+For passwordless PostgreSQL URLs, use `PGPASSFILE` or `~/.pgpass` (0600 on
+Unix). Matching uses the original host, port, database and user before DNS.
+Set `PG_TLS_SERVERNAME` to the certificate DNS name for a private alias.
+This explicitly enables verified TLS.
+
+### Library entry
+
+The ESM entry includes these runtime exports and TypeScript types.
+
+```ts
+import {
+  migrateExtract, parseRec, migratePlan, migrateApply, migrateVerify,
+  migrateReattribute, migrateWriteback, ReplayLedger, indexMessages, compare, prepare,
+  type ThreadProgress, type Rec,
+} from 'threadvault/migrate';
+```
+
+For incremental apply, pass `reopen` to return a fresh stream over the same input. Without it, the library buffers a one-shot iterable in memory.
 
 ### Prove it worked
 
@@ -350,6 +446,8 @@ threadvault migrate verify
 
   threads in source   7200
   verified clean      7199
+  target-native       0
+  order checked       0
 
   never-replayed       ok
   incomplete           ok
@@ -357,14 +455,55 @@ threadvault migrate verify
   message-count        1
   participant-count    ok
   unattributed         ok
+  sender-mapped-after-replay ok
+  out-of-order         ok
   untimed              ok
 
   - (message-count) thread 19:…: source has 14 message(s), target has 13
 ```
 
-It walks the replayed threads and compares message counts, participant counts, and whether every replayed message still carries a recoverable author and original timestamp. ACS control messages are excluded — the resource emits those itself, and counting them would make a correct replay look wrong.
+#### Verification findings
 
-Read-only, and never reads a message body: every check runs on counts and metadata. Exit code `0` if the estate matches, `1` if it does not, so it can gate a cutover.
+Verify reads target membership and message metadata. It ignores control events and compares replayed text and HTML posts with the selected source. A finding counts affected threads. The native-post total counts individual messages.
+
+| Report entry | Meaning | What to do |
+|---|---|---|
+| `target-native` (`targetNative` in JSON) | These target posts lack the `replayed: "true"` marker. They are excluded from the replay count. | This is informational. Preserve them and investigate if the target should have been idle. |
+| `never-replayed` | The ledger has no target for this source thread. | Check the input and ledger before replaying it. |
+| `incomplete` | The last checkpoint is unfinished. | Resume with the same ledger and verify again. |
+| `unreadable` | No available reader could inspect the thread. | Check membership and supply an authorized target reader. |
+| `message-count` | The number of replayed posts differs from the source. | Compare original message IDs for missing or duplicate deliveries before retrying. |
+| `participant-count` | An expected identity is absent after folding aliases and excluding recorded migrators. That person gets `Forbidden` when they reply. | Check the mapping and ensure rules. Restore authorized access and verify again. |
+| `unattributed` | The source expects a host sender but the replay lacks the host UUID. | Check the original message ID and the authoritative mapping. Older ledgers may lack evidence of a later mapping. |
+| `sender-mapped-after-replay` | The ledger recorded an unmapped delivery and the current source now expects a host sender. | Review the mapping and follow the [metadata correction procedure](#correct-sender-metadata). |
+| `untimed` | A replayed post lacks `originalCreatedOn`. | Check the source timestamp and replay metadata before relying on the timeline. |
+| `out-of-order` | A sampled thread has an invalid or decreasing original timestamp in target sequence order. | Review backfills, timestamps and source sequence IDs before cutover. |
+
+Only missing members are a finding. Extra target members are normal once the host app is live (staff added after cutover, or a migrator the ledger never recorded), so the JSON `detail` counts them as `extra` without failing the thread. Messages with no expected host sender do not trigger an attribution finding.
+
+#### Correct sender metadata
+
+Use `migrate reattribute` when a host mapping becomes available after replay. It fills an empty `originalSenderUserId` from the remapped source's `ourSenderUserId`. The ACS sender stays the same. The command preserves the other metadata and never sends message content, reposts a message or modifies the ledger.
+
+1. Review the new sender mappings and regenerate the remapped extract. Set `ACS_CONNECTION_STRING` and `ACS_EXPECT_RESOURCE` for the target. Put one affected source thread ID per line in `affected.txt`.
+2. Preview the changes. The command reads the target as a mapped participant. You can pass `--reader-acs-id` to select a current target member. Omit `--thread-ids affected.txt` to scan the whole extract.
+
+   ```sh
+   threadvault migrate reattribute --from-jsonl mapped.jsonl.gz --state replay.jsonl --thread-ids affected.txt --json
+   ```
+
+3. Review `candidates` and resolve conflicts before committing. Pause concurrent edits because ACS can accept another edit between the final read and the update. Commit probes the target resource, rereads each candidate as the actual author, updates only metadata and reads it back to confirm the change. The reader cannot grant edit rights.
+
+   ```sh
+   threadvault migrate reattribute --from-jsonl mapped.jsonl.gz --state replay.jsonl --thread-ids affected.txt --commit --json
+   threadvault migrate verify --from-jsonl mapped.jsonl.gz --state replay.jsonl --thread-ids affected.txt --json
+   ```
+
+ACS marks an updated message as edited (`editedOn`). Whether that shows depends on the host app: check one thread in the app before committing the rest. Only a message's sender can edit it, so posts sent as a migrator that was later retired cannot be corrected. Posts from unmapped or folded authors are sent as the system identity, which stays a member, so they can.
+
+Each candidate must belong to a finished ledger thread and match a unique replayed post by original message ID and timestamp. The author must be a known target identity. Native posts, unmapped sources and correct attributions need no edit. A different nonempty attribution is a conflict. For an unavailable author, check whether the original sending identity still has access. A retired identity may make correction impossible.
+
+The report contains counts only. Exit 1 means an unavailable thread or author, a missing or ambiguous match, a conflict, a concurrent change or an unconfirmed edit. Other candidates can still succeed. Preview again after resolving the issue. Confirmed corrections count as `alreadyCorrect` on subsequent runs.
 
 ### Point your app at it
 
@@ -385,13 +524,13 @@ The dry run reports exactly what `--commit` will do, and everything happens in o
 
 Running it again after a commit reports everything as already done.
 
-**The full migration is then:** `extract` → `plan` → `rehearse` → `apply` → `verify` → `writeback`. Nothing in that chain asks you to trust it.
+**The full migration is then:** `extract` → optional `remap` → `plan` → `rehearse` → `apply` → `verify` → `writeback`. Nothing in that chain asks you to trust it.
 
 ## Safety model
 
 | Guarantee | How |
 |---|---|
-| **Dry run by default** | Every writing command needs `--commit`. The dry run never opens a write connection. |
+| **Dry run by default** | Apply, remap and writeback preview changes by default. See [Commands](#commands) for probes, file output and rehearsal writes. |
 | **Resumable replay** | With `--state`, an interrupted `migrate apply` resumes instead of duplicating the estate. Progress is recorded as it happens, not at the end. |
 | **One bad thread is not a failed run** | A thread that cannot be read is reported and skipped, with a count at the end. An extract over thousands of threads does not end on one of them. |
 | **Resource GUID guard** | `ACS_EXPECT_RESOURCE` is required for any ACS write. The command probes the target and refuses on mismatch. |
@@ -430,13 +569,15 @@ quoting. Copy [`.env.example`](https://github.com/Het101/threadvault/blob/main/.
 | `doctor` | required unless `--no-acs` | required with `--no-acs` | optional; without it, only what ACS lists | `threadvault.yml` to read your own tables |
 | `mirror backfill` | required unless `--from-jsonl` | — | required with `--commit` | `--reader-acs-id`, or `--to-jsonl` to skip Postgres |
 | `migrate extract` | **required** | — | — | `--reader-acs-id`, `--out` |
-| `migrate plan` | — | optional — enables the stale-identity count | required with `--from-mirror` | `--from-jsonl` or `--from-mirror` |
-| `migrate rehearse` | **required** | **required** — it writes | — | `--system-acs-id`, `--non-system-acs-id`, `--non-system-our-user-id` |
-| `migrate apply` | **required** | **required** — it writes | required with `--from-mirror` | `--state`, and `--commit` to write |
-| `migrate verify` | **required** (the *new* resource) | — | required with `--from-mirror` | `--state` |
+| `migrate remap` | — | Required for system and target identity seeds | Required for configured queries, including `--seed-from-db` | `remap:` configuration, `--from-jsonl`, `--out` and `--state`. TSV-only mapping needs no database. |
+| `migrate plan` | — | Optional for the full plan's stale-ID count | Required with `--from-mirror` | Choose `--from-jsonl` or `--from-mirror`. Add `--state` for `--incremental`. |
+| `migrate rehearse` | Target | Required | — | Use `--mint` or supply `--system-acs-id` and `--non-system-acs-id`. |
+| `migrate apply` | Target | Required | Required with `--from-mirror` | Choose an input and keep `--state`. For `--incremental`, use the existing ledger and supply `--admin-acs-id` when a replacement migrator needs access. |
+| `migrate verify` | Target | — | Required with `--from-mirror` | Choose an input and supply `--state`. |
+| `migrate reattribute` | Target | Required | — | Supply `--from-jsonl` and `--state`. |
+| `migrate writeback` | — | Optional guard against a mismatched ledger | Required | Supply `--state` and a `host:` mapping. |
 
-`migrate plan` needs nothing at all to inspect a JSONL dump, which is why it is
-the safe first thing to run on an extract from someone else's machine.
+A full plan over a JSONL file needs no credentials. An incremental file plan also reads the ledger locally.
 
 ### Every variable
 
@@ -450,6 +591,8 @@ the safe first thing to run on an extract from someone else's machine.
 | `TWILIO_AUTH_TOKEN` | — | Used only when no API key is set. This is the whole account; prefer a key. |
 | `TWILIO_BASE_URL` | Twilio | Override the Conversations endpoint — for a regional host, or a stand-in server. Must be `https` unless it is loopback, because this URL carries the credential and the message bodies. |
 | `ACS_RETRY_ATTEMPTS` | `8` | Retries through ACS throttling; `retry-after` is honoured when ACS sends it. Permission and not-found errors fail at once rather than backing off through a schedule that cannot succeed. |
+| `PGPASSFILE` | `~/.pgpass` | If the URL omits its password, match the original host, port, database and user before DNS resolution. Use mode 0600 on Unix. |
+| `PG_TLS_SERVERNAME` | URL hostname | Set the certificate DNS name when connecting through a private alias. An explicit value enables TLS and certificate verification. |
 | `PG_SSL_NO_VERIFY` | `false` | Skips TLS certificate verification for remote Postgres. An escape hatch for a private CA. Leave it off — that connection carries credentials and message bodies. |
 | `PG_HOST_OVERRIDE` | — | `host=address` pairs, comma-separated, for pinned DNS. |
 | `PG_CONNECT_ATTEMPTS` | `5` | Connection retries, with backoff. |
@@ -460,26 +603,27 @@ passwords are stripped from every log line, error message and `--json` payload.
 
 ### Flags worth knowing
 
-- `--commit` — every writing command is a dry run without it.
-- `--state <path>` on `migrate apply` and `migrate verify` — the replay ledger.
-  Not required, but committing without it warns, and it should.
-- `--concurrency <n>` on `migrate extract` and `mirror backfill` — threads walked
-  at once, default 4.
-- `--json` on `doctor`, `migrate plan` and `migrate verify` — same data, machine
-  readable, same redaction. `doctor --json` carries the remediation too, so a
-  monitor can surface what to do and not only what is wrong.
-- `--no-bodies` on `migrate extract` — writes every thread, participant,
-  identity, timestamp and attribution field and **no message text**. That is
-  everything `plan` and `verify` read, so the analysis runs against a resource
-  whose contents are not allowed to leave it. `migrate apply` refuses such a
-  dump, in the dry run, before `--commit` is reached.
-- `--mint` on `migrate rehearse` — creates the two identities it needs and
-  removes them again. A new ACS resource has none, and ACS creates identities
-  only through its API, so without this a rehearsal on a fresh target meant
-  writing a script first. Identities you pass in are never deleted.
-- `--from-twilio` on `mirror backfill` — read Twilio Conversations instead of
-  ACS.
-
+| Flag | When to use it |
+|---|---|
+| `--json` | Every `migrate` command and `doctor` can print a machine-readable final summary. Check the exit code as well. |
+| `--state <path>` | Keep one replay ledger for remap, apply, incremental planning, verify, reattribute and writeback. |
+| `--incremental` | Plan compares selected histories with the ledger offline for file input. Apply revisits finished threads and sends only unseen replayable IDs. |
+| `--workers <n>` | Apply runs 1 to 64 parallel queues. The default is 1. Each thread stays serial. |
+| `--admin-acs-id <id>` | Supply a target member who can invite the replacement migrator on every resumed thread. |
+| `--force` | Use only with incremental apply after reviewing a shrink or changed prefix. It cannot bypass missing proof of a legacy delivery. |
+| `--thread-ids <file>` | Extract bypasses listing. Verify and reattribute limit their scope to the listed source threads. Use one source ID per line. |
+| `--changed-since <iso>` | Extract lists accessible threads and keeps those whose last message is at or after the adjusted cutoff. Include a timezone. |
+| `--margin <seconds>` | Extract subtracts this overlap from the cutoff. The default is 3600 seconds. Use 0 for the exact cutoff. |
+| `--also-thread-ids <file>` | Add explicit source IDs to the extract selection. Use this with activity filtering instead of combining `--changed-since` and `--thread-ids`. |
+| `--order-sample <n>` | Verify checks up to this many multi-message threads for nondecreasing original timestamps. The default is 0. |
+| `--seed-from-db` | Remap reads existing target IDs with `remap.seedQuery`. Review the preview before appending seeds with `--commit`. |
+| `--ensure-participants <file>` | Give apply and verify the same JSONL records containing `legacyThreadId` and a ledger `key` for each required member. |
+| `--commit` | Apply, remap, reattribute, writeback and mirror database backfill preview changes without this flag. Extract writes its output directly and rehearse writes a test thread. |
+| `--clear-stale` | Writeback with `--commit` clears other-resource identities that the ledger does not replace. Review stale users first. |
+| `--concurrency <n>` | Extract, verify and mirror backfill walk up to this many threads at once. The default is 4. |
+| `--no-bodies` | Extract omits message content for planning and verification. Apply refuses these dumps. |
+| `--mint` | Rehearse creates temporary identities on an empty target and removes them afterwards. |
+| `--from-twilio` | Mirror backfill reads Twilio Conversations. |
 
 ### Reading your own tables
 
@@ -552,10 +696,23 @@ It requires `ACS_EXPECT_RESOURCE`, probes the target, and refuses if the GUID
 differs. That is deliberate: it is the check that stops a replay landing on the
 wrong resource. `migrate rehearse` requires it too, for the same reason.
 
+### Apply requires --admin-acs-id
+
+A previous migrator retired or the ledger cannot identify an active creator. Pass `--admin-acs-id` with the ACS ID of a current target member who can invite participants on every affected thread. Check the target GUID and the member's access first. A host UUID or source identity will not work.
+
+### Cannot establish legacy prefix
+
+A count-only checkpoint needs matching target replay IDs. A missing ID, duplicate ID or count discrepancy prevents recovery. Confirm the ledger and target belong together. Compare the complete source history with target replay metadata in delivery order, excluding native posts. Recover a trusted ledger or reconcile the discrepancy before retrying. `--force` cannot reconstruct missing evidence.
+
+### A later pass returns 403 Forbidden
+
+Check which operation failed. The admin must be able to read the target roster and invite the current migrator. The sender must also be a member under its current target identity. Check for changed mappings, retired identities and missing ensured members. Restore only authorized access, then retry with the original ledger and the same input. On a verify-only failure, try `--reader-acs-id` with a current target member.
+
 ### Exit codes
 
-`0` clean · `1` findings, or a mismatch · `2` could not run. Safe to gate a
-deploy on.
+- `0` means the command completed without findings that affect its exit status.
+- `1` means findings or a mismatch. In particular, `migrate plan --incremental` exits 1 for a selected count-only checkpoint with deliveries it cannot verify offline (`unverified`), a shorter history or a prefix mismatch. An unverified count alone is not proof of message loss. Run incremental apply without `--commit` to check the target first.
+- `2` means the command could not run. Check the inputs, configuration and access before retrying.
 
 ## Design rules
 

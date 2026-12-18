@@ -104,3 +104,24 @@ describe('sourceJsonlFile line endings', () => {
     expect(out).toHaveLength(2);
   });
 });
+
+it('round trips gzip JSONL through a real gzip stream', async () => {
+  const path = join(dir, 'roundtrip.jsonl.gz');
+  const row = {
+    kind: 'participant' as const,
+    acsId: 'k',
+    legacyThreadId: 't',
+    displayName: null,
+    ourUserId: null,
+  };
+  await sinkJsonl(
+    (async function* () {
+      yield row;
+    })(),
+    path,
+  );
+  expect(readFileSync(path).readUInt16BE(0)).toBe(0x1f8b);
+  const rows = [];
+  for await (const rec of sourceJsonlFile(path)) rows.push(rec);
+  expect(rows).toEqual([row]);
+});

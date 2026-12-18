@@ -1,8 +1,23 @@
 import { config as loadDotenv } from 'dotenv';
 import { Command } from 'commander';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+
+import { gunzipSync } from 'node:zlib';
+function readList(file: string) {
+  const bytes = readFileSync(file);
+  return (file.endsWith('.gz') ? gunzipSync(bytes) : bytes).toString('utf8');
+}
+function threadList(file?: string) {
+  if (!file) return undefined;
+  const ids = readList(file)
+    .split('\n')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  if (!ids.length) throw new Error('Thread list is empty');
+  return [...new Set(ids)];
+}
 
 // The version was a literal in the .version() call below and drifted from
 // package.json at the v0.10.1 release: CI caught the built binary printing
@@ -479,48 +494,66 @@ const migrate = program.command('migrate').description('Replay an estate into a 
 
 migrate
   .command('rehearse')
-  .description('Write a synthetic thread to the target ACS resource and assert the four durability goals, then delete it.')
+  .description(
+    'Write a synthetic thread to the target ACS resource and assert the four durability goals, then delete it.',
+  )
   .option('--system-acs-id <id>', 'system ACS identity')
   .option('--non-system-acs-id <id>', 'non-system ACS identity')
   .option('--non-system-our-user-id <id>', 'non-system OUR UUID')
   .option('--keep', 'do not delete the rehearsed thread')
+  .option('--json', 'print summary as JSON')
   .option('--mint', 'create the identities this needs, then remove them (for an empty target)')
-  .action(async (opts: { systemAcsId?: string; nonSystemAcsId?: string; nonSystemOurUserId?: string; keep?: boolean; mint?: boolean }) => {
-    try {
-      // rehearse writes to ACS, so it takes the same guard as apply.
-      const targetResourceGuid = await acsExpectResource();
-      if (!targetResourceGuid) {
-        logError('ACS_EXPECT_RESOURCE is required. Rehearse writes a thread to the target and refuses without it.');
+  .action(
+    async (opts: {
+      systemAcsId?: string;
+      nonSystemAcsId?: string;
+      nonSystemOurUserId?: string;
+      keep?: boolean;
+      mint?: boolean;
+      json?: boolean;
+    }) => {
+      try {
+        // rehearse writes to ACS, so it takes the same guard as apply.
+        const targetResourceGuid = await acsExpectResource();
+        if (!targetResourceGuid) {
+          logError(
+            'ACS_EXPECT_RESOURCE is required. Rehearse writes a thread to the target and refuses without it.',
+          );
+          process.exit(2);
+        }
+        const cs = await acsConnectionString();
+        if (!cs) {
+          logError('ACS_CONNECTION_STRING is not set');
+          process.exit(2);
+        }
+        // A fresh target resource has no identities and ACS only creates them
+        // through the API, so demanding them up front made rehearse unusable on
+        // exactly the resource it is meant for.
+        if (!opts.mint && (!opts.systemAcsId || !opts.nonSystemAcsId)) {
+          logError(
+            'rehearse needs --system-acs-id and --non-system-acs-id, or --mint to create them for this run',
+          );
+          process.exit(2);
+        }
+        if (!opts.json) log('Starting rehearse...');
+        const { migrateRehearse } = await lazy.rehearse();
+        await migrateRehearse({
+          connectionString: cs,
+          targetResourceGuid,
+          systemAcsId: opts.systemAcsId,
+          nonSystemAcsId: opts.nonSystemAcsId,
+          nonSystemOurUserId: opts.nonSystemOurUserId,
+          keep: opts.keep,
+          mint: opts.mint,
+          quiet: opts.json,
+        });
+        if (opts.json) logJson({ passed: true, kept: !!opts.keep });
+      } catch (e) {
+        logError(e instanceof Error ? e.message : String(e));
         process.exit(2);
       }
-      const cs = await acsConnectionString();
-      if (!cs) {
-        logError('ACS_CONNECTION_STRING is not set');
-        process.exit(2);
-      }
-      // A fresh target resource has no identities and ACS only creates them
-      // through the API, so demanding them up front made rehearse unusable on
-      // exactly the resource it is meant for.
-      if (!opts.mint && (!opts.systemAcsId || !opts.nonSystemAcsId)) {
-        logError('rehearse needs --system-acs-id and --non-system-acs-id, or --mint to create them for this run');
-        process.exit(2);
-      }
-      log('Starting rehearse...');
-      const { migrateRehearse } = await lazy.rehearse();
-      await migrateRehearse({
-        connectionString: cs,
-        targetResourceGuid,
-        systemAcsId: opts.systemAcsId,
-        nonSystemAcsId: opts.nonSystemAcsId,
-        nonSystemOurUserId: opts.nonSystemOurUserId,
-        keep: opts.keep,
-        mint: opts.mint,
-      });
-    } catch (e) {
-      logError(e instanceof Error ? e.message : String(e));
-      process.exit(2);
-    }
-  });
+    },
+  );
 
 migrate
   .command('extract')
@@ -528,31 +561,151 @@ migrate
   .requiredOption('--out <path>', 'JSONL output path')
   .option('--reader-acs-id <id>', 'ACS identity to read as')
   .option('--concurrency <n>', 'threads walked at once (messages stay serial)', '4')
+  .option('--thread-ids <file>', 'only these source thread IDs, one per line')
+  .option('--changed-since <iso>', 'list threads active since this timestamp')
+  .option('--margin <seconds>', 'overlap for --changed-since', '3600')
+  .option('--also-thread-ids <file>', 'include quiet threads by ID')
+  .option('--json', 'print summary as JSON')
   .option('--no-bodies', 'omit message text; the dump then works with plan and verify, not apply')
-  .action(async (opts: { out: string; readerAcsId?: string; concurrency?: string; bodies?: boolean }) => {
-    try {
-      const cs = await acsConnectionString();
-      if (!cs) {
-        logError('ACS_CONNECTION_STRING is not set');
+  .action(
+    async (opts: {
+      out: string;
+      threadIds?: string;
+      alsoThreadIds?: string;
+      changedSince?: string;
+      margin: string;
+      json?: boolean;
+      readerAcsId?: string;
+      concurrency?: string;
+      bodies?: boolean;
+    }) => {
+      try {
+        const cs = await acsConnectionString();
+        if (!cs) {
+          logError('ACS_CONNECTION_STRING is not set');
+          process.exit(2);
+        }
+        if (!opts.readerAcsId) {
+          logError('--reader-acs-id is required');
+          process.exit(2);
+        }
+        const { migrateExtract } = await lazy.extract();
+        const stats = await migrateExtract({
+          quiet: opts.json,
+          threadIds: threadList(opts.threadIds),
+          alsoThreadIds: threadList(opts.alsoThreadIds),
+          changedSince: opts.changedSince,
+          margin: Number(opts.margin),
+          connectionString: cs,
+          readerAcsId: opts.readerAcsId,
+          outPath: opts.out,
+          concurrency: Math.max(1, Number(opts.concurrency ?? 4)),
+          withoutBodies: opts.bodies === false,
+        });
+        if (opts.json) logJson(stats);
+      } catch (e) {
+        logError(e instanceof Error ? e.message : String(e));
         process.exit(2);
       }
-      if (!opts.readerAcsId) {
-        logError('--reader-acs-id is required');
-        process.exit(2);
+    },
+  );
+
+migrate
+  .command('remap')
+  .description('Map a grouped dump using trusted read-only host queries or TSV')
+  .requiredOption('--from-jsonl <file>')
+  .requiredOption('--out <file>')
+  .requiredOption('--state <file>')
+  .option('--config <path>')
+  .option('--seed-from-db', 'read existing target identities from remap.seedQuery')
+  .option('--commit', 'create output and append seeds')
+  .option('--json', 'print summary as JSON')
+  .action(
+    async (opts: {
+      fromJsonl: string;
+      out: string;
+      state: string;
+      config?: string;
+      seedFromDb?: boolean;
+      commit?: boolean;
+      json?: boolean;
+    }) => {
+      let db: PgClient | undefined;
+      let ledger: ReplayLedgerType | undefined;
+      try {
+        const { loadConfig, requireEnv } = await lazy.config();
+        const config = loadConfig(opts.config).remap;
+        if (!config) throw new Error('Expected remap settings in threadvault.yml');
+        const { prepare } = await import('./migrate/prepare.ts');
+        const { ReplayLedger } = await lazy.state();
+        const { sinkJsonl } = await import('./mirror/sink-jsonl.ts');
+        const { sourceJsonlFile } = await lazy.sourceJsonl();
+        const paths = await import('node:path');
+        const { open, rename, unlink } = await import('node:fs/promises');
+        if (new Set([opts.fromJsonl, opts.out, opts.state].map((v) => paths.resolve(v))).size !== 3)
+          throw new Error('Use distinct input, output and state paths');
+        const staged = ReplayLedger.snapshot(opts.state);
+        const existingSeeds = staged.identities.size;
+        const input = prepare({
+          config,
+          ledger: staged,
+          guid: await acsExpectResource(),
+          seed: !!opts.seedFromDb,
+          source: sourceJsonlFile(opts.fromJsonl),
+          query: async (sql) => {
+            if (!/^\s*select\b/i.test(sql) || sql.trim().replace(/;$/, '').includes(';'))
+              throw new Error('Expected one trusted SELECT per remap query');
+            db ??= await (await lazy.pg()).connectReadOnly(requireEnv('DATABASE_URL'));
+            try {
+              return (await db.query<{ acs?: string; key?: string; thread?: string }>(sql)).rows;
+            } catch {
+              throw new Error('Remap SELECT failed');
+            }
+          },
+        });
+        const stats = { threads: 0, participants: 0, messages: 0, seeds: 0, committed: !!opts.commit };
+        async function* counted() {
+          for await (const row of input) {
+            if (row.kind === 'thread') stats.threads++;
+            else if (row.kind === 'participant') stats.participants++;
+            else stats.messages++;
+            yield row;
+          }
+          if (!stats.threads) throw new Error('No threads to remap');
+        }
+        if (opts.commit) {
+          const tmp = opts.out + '.partial' + (opts.out.endsWith('.gz') ? '.gz' : '');
+          const reservation = await open(tmp, 'wx', 0o600);
+          await reservation.close();
+          try {
+            await sinkJsonl(counted(), tmp);
+            ledger = ReplayLedger.open(opts.state);
+            for (const [key, id] of staged.identities)
+              if (ledger.identities.has(key) && ledger.identities.get(key) !== id)
+                throw new Error('Seed conflicts with ledger');
+            const output = await open(opts.out, 'wx', 0o600);
+            await output.close();
+            for (const [key, id] of staged.identities)
+              if (!ledger.identities.has(key)) ledger.recordIdentity(key, id);
+            await rename(tmp, opts.out);
+          } finally {
+            await unlink(tmp).catch(() => undefined);
+          }
+        } else {
+          for await (const row of counted()) void row;
+        }
+        stats.seeds = staged.identities.size - existingSeeds;
+        if (opts.json) logJson(stats);
+        else log('Remap summary', stats);
+      } catch (e) {
+        logError(e instanceof Error ? e.message : 'Remap failed');
+        process.exitCode = 2;
+      } finally {
+        ledger?.close();
+        await db?.end();
       }
-      const { migrateExtract } = await lazy.extract();
-      await migrateExtract({
-        connectionString: cs,
-        readerAcsId: opts.readerAcsId,
-        outPath: opts.out,
-        concurrency: Math.max(1, Number(opts.concurrency ?? 4)),
-        withoutBodies: opts.bodies === false,
-      });
-    } catch (e) {
-      logError(e instanceof Error ? e.message : String(e));
-      process.exit(2);
-    }
-  });
+    },
+  );
 
 migrate
   .command('apply')
@@ -567,134 +720,186 @@ migrate
     '--ensure-participants <path>',
     'JSONL of {"legacyThreadId","key"}: people who must be on a replayed thread even when the source left them off. key is a ledger key (our user id, or old ACS id).',
   )
+  .option('--incremental', 'compare finished threads and send new IDs only')
+  .option('--admin-acs-id <id>', 'target member that can invite a replacement migrator')
+  .option('--workers <n>', 'parallel replay lanes, 1–64', '1')
+  .option('--force', 'accept changed incremental history, never resend known IDs')
+  .option('--json', 'print summary as JSON')
   .option('--commit', 'must be passed to write to ACS (otherwise dry-run)')
-  .action(async (opts: { fromJsonl?: string; fromMirror?: boolean; state?: string; ensureParticipants?: string; commit?: boolean }) => {
-    let db: PgClient | undefined;
-    let ledger: ReplayLedgerType | undefined;
-    try {
-      const targetResourceGuid = await acsExpectResource();
-      if (!targetResourceGuid) {
-        logError('ACS_EXPECT_RESOURCE is required. The command refuses to write without it.');
-        process.exit(2);
-      }
-
-      const cs = await acsConnectionString();
-      if (!cs) {
-        logError('ACS_CONNECTION_STRING is not set');
-        process.exit(2);
-      }
-
-      let sourceStream: AsyncIterable<Rec>;
-      if (opts.fromJsonl) {
-        sourceStream = (await lazy.sourceJsonl()).sourceJsonlFile(opts.fromJsonl);
-      } else if (opts.fromMirror) {
-        const dbUrl = process.env.DATABASE_URL;
-        if (!dbUrl) {
-          logError('DATABASE_URL is not set for --from-mirror');
+  .action(
+    async (opts: {
+      fromJsonl?: string;
+      fromMirror?: boolean;
+      state?: string;
+      incremental?: boolean;
+      workers: string;
+      adminAcsId?: string;
+      force?: boolean;
+      json?: boolean;
+      ensureParticipants?: string;
+      commit?: boolean;
+    }) => {
+      let db: PgClient | undefined;
+      let ledger: ReplayLedgerType | undefined;
+      try {
+        const targetResourceGuid = await acsExpectResource();
+        if (!targetResourceGuid) {
+          logError('ACS_EXPECT_RESOURCE is required. The command refuses to write without it.');
           process.exit(2);
         }
-        db = await (await lazy.pg()).connectReadOnly(dbUrl);
-        sourceStream = (await lazy.sourcePostgres()).sourcePostgres(db);
-      } else {
-        logError('Must specify --from-jsonl or --from-mirror');
+
+        const cs = await acsConnectionString();
+        if (!cs) {
+          logError('ACS_CONNECTION_STRING is not set');
+          process.exit(2);
+        }
+
+        let sourceStream: AsyncIterable<Rec>;
+        if (opts.fromJsonl) {
+          sourceStream = (await lazy.sourceJsonl()).sourceJsonlFile(opts.fromJsonl);
+        } else if (opts.fromMirror) {
+          const dbUrl = process.env.DATABASE_URL;
+          if (!dbUrl) {
+            logError('DATABASE_URL is not set for --from-mirror');
+            process.exit(2);
+          }
+          db = await (await lazy.pg()).connectReadOnly(dbUrl);
+          sourceStream = (await lazy.sourcePostgres()).sourcePostgres(db);
+        } else {
+          logError('Must specify --from-jsonl or --from-mirror');
+          process.exit(2);
+        }
+
+        const { ReplayLedger } = await lazy.state();
+        if (opts.incremental && !opts.state) throw new Error('--incremental requires --state');
+        ledger = !opts.state ? ReplayLedger.ephemeral()
+          : opts.commit ? ReplayLedger.open(opts.state, opts.incremental)
+          : opts.incremental ? ReplayLedger.read(opts.state) : ReplayLedger.snapshot(opts.state);
+        if (opts.incremental && !ledger.threads.size) throw new Error('--incremental requires a populated thread ledger');
+        const doneThreads = [...ledger.threads.values()].filter((t) => t.done).length;
+        if (!opts.json && opts.state && (ledger.identities.size || ledger.threads.size)) {
+          log(
+            `Resuming from ${opts.state}: ${ledger.identities.size} identit(ies), ` +
+              `${doneThreads} thread(s) already replayed`,
+          );
+        }
+        if (!opts.state && opts.commit) {
+          logError(
+            'WARNING: --state is not set. Minted identities and replay progress are discarded when ' +
+              'this process exits, so no real user will be able to open the replayed threads and an ' +
+              'interrupted run cannot be resumed without duplicating everything it already wrote.',
+          );
+        }
+
+        const { migrateApply, parseEnsureParticipants } = await lazy.apply();
+        const ensureParticipants = opts.ensureParticipants
+          ? parseEnsureParticipants(readList(opts.ensureParticipants))
+          : undefined;
+        const fileSource = opts.fromJsonl ? (await lazy.sourceJsonl()).sourceJsonlFile : undefined;
+        const stats = await migrateApply({
+          reopen: fileSource ? () => fileSource(opts.fromJsonl!) : undefined,
+          incremental: opts.incremental,
+          workers: Number(opts.workers),
+          adminAcsId: opts.adminAcsId,
+          force: opts.force,
+          quiet: opts.json,
+          connectionString: cs,
+          sourceStream,
+          targetResourceGuid,
+          commit: !!opts.commit,
+          ledger,
+          ensureParticipants,
+        });
+        if (opts.json) logJson(stats);
+      } catch (e) {
+        logError(e instanceof Error ? e.message : String(e));
         process.exit(2);
+      } finally {
+        // Close even on failure: entries written before the crash are real, and a
+        // resumed run reads them rather than duplicating the work they describe.
+        ledger?.close();
+        if (db) {
+          await db.end().catch(() => undefined);
+        }
       }
-
-      const { ReplayLedger } = await lazy.state();
-      ledger = opts.state ? ReplayLedger.open(opts.state) : ReplayLedger.ephemeral();
-      const doneThreads = [...ledger.threads.values()].filter((t) => t.done).length;
-      if (opts.state && (ledger.identities.size || ledger.threads.size)) {
-        log(
-          `Resuming from ${opts.state}: ${ledger.identities.size} identit(ies), ` +
-            `${doneThreads} thread(s) already replayed`,
-        );
-      }
-      if (!opts.state && opts.commit) {
-        logError(
-          'WARNING: --state is not set. Minted identities and replay progress are discarded when ' +
-            'this process exits, so no real user will be able to open the replayed threads and an ' +
-            'interrupted run cannot be resumed without duplicating everything it already wrote.',
-        );
-      }
-
-      const { migrateApply, parseEnsureParticipants } = await lazy.apply();
-      const ensureParticipants = opts.ensureParticipants
-        ? parseEnsureParticipants((await import('node:fs')).readFileSync(opts.ensureParticipants, 'utf8'))
-        : undefined;
-      await migrateApply({
-        connectionString: cs,
-        sourceStream,
-        targetResourceGuid,
-        commit: !!opts.commit,
-        ledger,
-        ensureParticipants,
-      });
-    } catch (e) {
-      logError(e instanceof Error ? e.message : String(e));
-      process.exit(2);
-    } finally {
-      // Close even on failure: entries written before the crash are real, and a
-      // resumed run reads them rather than duplicating the work they describe.
-      ledger?.close();
-      if (db) {
-        await db.end().catch(() => undefined);
-      }
-    }
-  });
+    },
+  );
 
 migrate
   .command('plan')
   .description('Inspect a dump and flag gaps before you replay. Read-only.')
   .option('--from-jsonl <path>', 'JSONL extract to inspect')
   .option('--from-mirror', 'inspect the Postgres mirror instead of a JSONL file')
+  .option('--incremental', 'compare selected source threads against the ledger offline')
+  .option('--state <path>', 'existing replay ledger')
   .option('--json', 'print the plan as JSON')
-  .action(async (opts: { fromJsonl?: string; fromMirror?: boolean; json?: boolean }) => {
-    let db: PgClient | undefined;
-    try {
-      const targetResourceGuid = (await acsExpectResource()) ?? undefined;
-      let sourceStream: AsyncIterable<Rec>;
-      if (opts.fromJsonl) {
-        sourceStream = (await lazy.sourceJsonl()).sourceJsonlFile(opts.fromJsonl);
-      } else if (opts.fromMirror) {
-        const dbUrl = process.env.DATABASE_URL;
-        if (!dbUrl) {
-          logError('DATABASE_URL is not set for --from-mirror');
+  .action(
+    async (opts: {
+      fromJsonl?: string;
+      fromMirror?: boolean;
+      incremental?: boolean;
+      state?: string;
+      json?: boolean;
+    }) => {
+      let db: PgClient | undefined;
+      try {
+        const targetResourceGuid = (await acsExpectResource()) ?? undefined;
+        let sourceStream: AsyncIterable<Rec>;
+        if (opts.fromJsonl) {
+          sourceStream = (await lazy.sourceJsonl()).sourceJsonlFile(opts.fromJsonl);
+        } else if (opts.fromMirror) {
+          const dbUrl = process.env.DATABASE_URL;
+          if (!dbUrl) {
+            logError('DATABASE_URL is not set for --from-mirror');
+            process.exit(2);
+          }
+          db = await (await lazy.pg()).connectReadOnly(dbUrl);
+          sourceStream = (await lazy.sourcePostgres()).sourcePostgres(db);
+        } else {
+          logError('Must specify --from-jsonl or --from-mirror');
           process.exit(2);
         }
-        db = await (await lazy.pg()).connectReadOnly(dbUrl);
-        sourceStream = (await lazy.sourcePostgres()).sourcePostgres(db);
-      } else {
-        logError('Must specify --from-jsonl or --from-mirror');
-        process.exit(2);
-      }
 
-      const { migratePlan, logPlan } = await lazy.plan();
-      const report = await migratePlan(sourceStream, targetResourceGuid);
-      if (opts.json) {
-        logJson(report);
-      } else {
-        logPlan(report, targetResourceGuid);
-      }
-      // A dump with nothing in it printed a row of zeros and exited 0, which
-      // this tool's exit codes define as clean. plan is step 1 before apply, so
-      // a mistyped path or an extract that never finished writing read as a
-      // successful plan of an estate with nothing wrong with it.
-      if (report.threads === 0 && report.participants === 0 && report.messages === 0) {
-        logError(
-          `No records read from ${opts.fromJsonl ?? 'the mirror'}. Nothing to plan, so this ` +
-            'is not a clean estate. Check the path, and that the extract finished writing.',
-        );
+        if (opts.incremental) {
+          if (!opts.state) throw new Error('--incremental requires --state');
+          const { indexMessages, compare, summary } = await import('./migrate/incremental.ts');
+          const ledger = (await lazy.state()).ReplayLedger.read(opts.state);
+          const index = await indexMessages(sourceStream);
+          if (!index.size) throw new Error('No records read for incremental plan');
+          const { report } = compare(index, ledger);
+          if (opts.json) logJson(report);
+          else log(summary(report));
+          if (report.shrunk || report.prefixMismatches || report.unverified) process.exitCode = 1;
+          return;
+        }
+        const { migratePlan, logPlan } = await lazy.plan();
+        const report = await migratePlan(sourceStream, targetResourceGuid);
+        if (opts.json) {
+          logJson(report);
+        } else {
+          logPlan(report, targetResourceGuid);
+        }
+        // A dump with nothing in it printed a row of zeros and exited 0, which
+        // this tool's exit codes define as clean. plan is step 1 before apply, so
+        // a mistyped path or an extract that never finished writing read as a
+        // successful plan of an estate with nothing wrong with it.
+        if (report.threads === 0 && report.participants === 0 && report.messages === 0) {
+          logError(
+            `No records read from ${opts.fromJsonl ?? 'the mirror'}. Nothing to plan, so this ` +
+              'is not a clean estate. Check the path, and that the extract finished writing.',
+          );
+          process.exit(2);
+        }
+      } catch (e) {
+        logError(e instanceof Error ? e.message : String(e));
         process.exit(2);
+      } finally {
+        if (db) {
+          await db.end().catch(() => undefined);
+        }
       }
-    } catch (e) {
-      logError(e instanceof Error ? e.message : String(e));
-      process.exit(2);
-    } finally {
-      if (db) {
-        await db.end().catch(() => undefined);
-      }
-    }
-  });
+    },
+  );
 
 migrate
   .command('verify')
@@ -703,6 +908,9 @@ migrate
   .option('--from-mirror', 'the Postgres mirror that was replayed')
   .requiredOption('--state <path>', 'the replay ledger written by migrate apply')
   .option('--reader-acs-id <id>', 'identity to read the target as')
+  .option('--ensure-participants <file>', 'same additional members as apply')
+  .option('--order-sample <n>', 'check original timestamps in replay order', '0')
+  .option('--thread-ids <file>', 'verify only these source IDs')
   .option('--concurrency <n>', 'threads verified at once', '4')
   .option('--json', 'print the report as JSON')
   .action(
@@ -710,6 +918,9 @@ migrate
       fromJsonl?: string;
       fromMirror?: boolean;
       state: string;
+      orderSample: string;
+      threadIds?: string;
+      ensureParticipants?: string;
       readerAcsId?: string;
       concurrency?: string;
       json?: boolean;
@@ -739,9 +950,14 @@ migrate
           process.exit(2);
         }
 
-        ledger = (await lazy.state()).ReplayLedger.open(opts.state);
+        ledger = (await lazy.state()).ReplayLedger.read(opts.state);
         const { migrateVerify, formatVerify, verifyExitCode } = await lazy.verify();
         const report = await migrateVerify({
+          ensureParticipants: opts.ensureParticipants
+            ? (await lazy.apply()).parseEnsureParticipants(readList(opts.ensureParticipants))
+            : undefined,
+          orderSample: Number(opts.orderSample),
+          threadIds: threadList(opts.threadIds),
           connectionString: cs,
           sourceStream,
           ledger,
@@ -763,6 +979,52 @@ migrate
       }
     },
   );
+
+migrate
+  .command('reattribute')
+  .description('Fill missing replay sender UUIDs from a remapped extract')
+  .requiredOption('--from-jsonl <path>', 'Remapped source extract')
+  .requiredOption('--state <path>', 'Replay ledger (read only)')
+  .option('--reader-acs-id <id>', 'Read as this target member')
+  .option('--thread-ids <path>', 'One source thread ID per line')
+  .option('--commit', 'Update metadata and verify each change')
+  .option('--json', 'Print counts as JSON')
+  .action(async (opts: {
+    fromJsonl: string;
+    state: string;
+    readerAcsId?: string;
+    threadIds?: string;
+    commit?: boolean;
+    json?: boolean;
+  }) => {
+    try {
+      const connectionString = await acsConnectionString();
+      const targetResourceGuid = await acsExpectResource();
+      if (!connectionString || !targetResourceGuid) {
+        logError('Set ACS_CONNECTION_STRING and ACS_EXPECT_RESOURCE for the target.');
+        process.exitCode = 2;
+        return;
+      }
+      const { migrateReattribute } = await import('./migrate/reattribute.ts');
+      const { ReplayLedger } = await lazy.state();
+      const report = await migrateReattribute({
+        connectionString,
+        targetResourceGuid,
+        ledger: ReplayLedger.read(opts.state, true),
+        sourceStream: (await lazy.sourceJsonl()).sourceJsonlFile(opts.fromJsonl, true),
+        threadIds: threadList(opts.threadIds),
+        readerAcsId: opts.readerAcsId,
+        commit: opts.commit,
+      });
+      if (opts.json) logJson(report);
+      else log((opts.commit ? 'Reattribute' : 'Dry run') + ' ' + JSON.stringify(report));
+      const { unavailable, conflicts, ambiguous, missing, changed, failed } = report;
+      process.exitCode = unavailable + conflicts + ambiguous + missing + changed + failed ? 1 : 0;
+    } catch {
+      logError('Cannot reattribute. Check the target resource, ledger, source IDs, timestamps and sender UUIDs.');
+      process.exitCode = 2;
+    }
+  });
 
 migrate
   .command('writeback')

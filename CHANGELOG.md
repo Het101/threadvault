@@ -8,6 +8,42 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Added
+
+- `migrate reattribute` previews missing sender UUIDs and updates replay metadata with `--commit`.
+
+- Plan and replay incremental extracts by original message ID. Check legacy
+  prefixes against target metadata, restore missing senders through a member
+  admin and share identity checkpoints across parallel replay workers.
+- Select threads by ID or activity window. Remap grouped files using TSV or
+  read-only host queries, fold aliases, ensure members and seed target IDs.
+- Verify distinct membership, native posts, sender mapping changes and sampled
+  message order. Add JSON summaries, gzip files and typed threadvault/migrate exports.
+- Support PostgreSQL password files and a verified TLS server name override.
+
+### Changed
+
+- Verify reports `participant-count` only when an expected member is missing.
+  Extra target members (staff added after cutover, unrecorded migrators) are
+  counted in the finding detail but no longer fail a thread.
+- A writable ledger must be plain `.jsonl`. Compressed ledgers can still be read
+  by `plan`, `verify` and `reattribute`.
+
+### Fixed
+
+- Exercise the built CLI through an npm-style symlink in the regression suite.
+- Resuming an unfinished thread no longer resends a message that landed just
+  before the previous run was killed and before its ledger line was written.
+- A count-only (pre-0.14) ledger that is behind the target is resumed from the
+  target's replay IDs instead of stopping the whole pass. Errors name the thread.
+  Legacy prefix recovery before an incremental pass now runs 8 threads at a time.
+- `migrate remap` sends messages from folded authors as the system identity
+  with no host sender, as earlier releases did, so `sender-mapped-after-replay`
+  and `reattribute` can find them once that person is mapped.
+- Loading a merged ledger no longer forgets the active migrator when a line
+  retires a different one.
+- `extractAcs({ threadIds: [] })` again means every thread.
+
 ## [0.13.1] - 2026-12-11
 
 Patch: the CLI runs on Linux and macOS again. No other behaviour changes. Anyone who gated on a `threadvault` exit code on Linux or macOS since 0.7.0 should re-run it.

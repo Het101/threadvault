@@ -8,6 +8,10 @@ export type ExtractOpts = {
   readerAcsId: string;
   outPath: string;
   threadIds?: string[];
+  changedSince?: string;
+  margin?: number;
+  alsoThreadIds?: string[];
+  quiet?: boolean;
   /** Threads walked at once. Messages inside a thread always stay serial. */
   concurrency?: number;
   /** Write no message bodies. See ExtractOpts in mirror/extract.ts. */
@@ -19,14 +23,21 @@ export type ExtractOpts = {
  * Field names stay byte-compatible with existing production dumps.
  */
 export async function migrateExtract(opts: ExtractOpts): Promise<{
+  listed?: number;
+  kept?: number;
   threads: number;
   participants: number;
   messages: number;
 }> {
+  const selection = { listed: 0, kept: 0 };
   const stream = extractAcs({
     connectionString: opts.connectionString,
     readerAcsId: opts.readerAcsId,
     threadIds: opts.threadIds,
+    changedSince: opts.changedSince,
+    margin: opts.margin,
+    alsoThreadIds: opts.alsoThreadIds,
+    selection,
     concurrency: opts.concurrency,
     withoutBodies: opts.withoutBodies,
   });
@@ -48,11 +59,12 @@ export async function migrateExtract(opts: ExtractOpts): Promise<{
   const bodyNote = opts.withoutBodies
     ? ' No message bodies were read: this dump is for plan and verify, and apply will refuse it.'
     : '';
-  log(
-    `Extract complete. Threads: ${threads}, Participants: ${participants}, ` +
-      `Messages: ${messages}.${bodyNote}`,
-  );
-  return { threads, participants, messages };
+  if (!opts.quiet)
+    log(
+      `Listed ${selection.listed}, kept ${selection.kept}. Extract complete. Threads: ${threads}, Participants: ${participants}, ` +
+        `Messages: ${messages}.${bodyNote}`,
+    );
+  return { threads, participants, messages, ...(opts.changedSince || opts.quiet ? selection : {}) };
 }
 
 export { parseRec };

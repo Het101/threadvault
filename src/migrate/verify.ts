@@ -12,6 +12,8 @@ export type VerifyIssue =
   | 'message-count'
   | 'participant-count'
   | 'unattributed'
+  | 'sender-mapped-after-replay'
+  | 'out-of-order'
   | 'untimed';
 
 export type VerifyFinding = {
@@ -23,6 +25,8 @@ export type VerifyFinding = {
 };
 
 export type VerifyReport = {
+  targetNative: number;
+  orderChecked: number;
   threadsChecked: number;
   threadsClean: number;
   findings: VerifyFinding[];
@@ -34,8 +38,10 @@ export const VERIFY_ISSUES: Record<VerifyIssue, string> = {
   incomplete: 'The ledger says this thread never finished.',
   unreadable: 'The replayed thread could not be read back.',
   'message-count': 'The replayed thread holds a different number of messages than the source.',
-  'participant-count': 'The replayed thread holds a different number of participants.',
-  unattributed: 'Replayed messages carry no originalSenderUserId — the author is unrecoverable.',
+  'participant-count': 'Expected participants are missing from the replayed thread.',
+  unattributed: 'A mapped message lacks originalSenderUserId.',
+  'sender-mapped-after-replay': 'Sender mapped after replay.',
+  'out-of-order': 'Original timestamps decrease in target sequence order.',
   untimed: 'Replayed messages carry no originalCreatedOn — they will show the replay date.',
 };
 
@@ -52,17 +58,16 @@ type Expected = {
    * misses every participant the source could name properly.
    */
   participantKeys: string[];
+  systemMessages: Set<string>;
 };
 
 /** Fold the source into per-thread expectations. Bodies are never retained. */
-export async function expectationsFrom(
-  stream: AsyncIterable<Rec>,
-): Promise<Map<string, Expected>> {
+export async function expectationsFrom(stream: AsyncIterable<Rec>): Promise<Map<string, Expected>> {
   const expected = new Map<string, Expected>();
   const bump = (id: string): Expected => {
     let e = expected.get(id);
     if (!e) {
-      e = { participants: 0, messages: 0, participantKeys: [] };
+      e = { participants: 0, messages: 0, participantKeys: [], systemMessages: new Set() };
       expected.set(id, e);
     }
     return e;
@@ -75,8 +80,12 @@ export async function expectationsFrom(
       // identityKey() in apply.ts, mirrored.
       const key = rec.ourUserId?.trim() || rec.acsId;
       if (key) e.participantKeys.push(key);
+    } else if (rec.kind === 'message' && isReplayable(rec)) {
+      const e = bump(rec.legacyThreadId);
+      e.messages++;
+      if (!rec.ourSenderUserId && !rec.metadata?.originalSenderUserId)
+        e.systemMessages.add(rec.messageId);
     }
-    else if (rec.kind === 'message' && isReplayable(rec)) bump(rec.legacyThreadId).messages++;
   }
   return expected;
 }
@@ -88,6 +97,9 @@ export type VerifyOpts = {
   /** Identity to read the target as. Defaults to a freshly minted one. */
   readerAcsId?: string;
   concurrency?: number;
+  threadIds?: string[];
+  orderSample?: number;
+  ensureParticipants?: Map<string, string[]>;
 };
 
 /**
@@ -102,6 +114,19 @@ export type VerifyOpts = {
  */
 export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
   const expected = await expectationsFrom(opts.sourceStream);
+  const sample = opts.orderSample ?? 0;
+  if (!Number.isSafeInteger(sample) || sample < 0)
+    throw new Error('--order-sample must be a non-negative integer');
+  if (opts.threadIds) {
+    const selected = new Set(opts.threadIds);
+    for (const id of selected)
+      if (!expected.has(id)) throw new Error('Requested thread missing from verify source');
+    for (const id of expected.keys()) if (!selected.has(id)) expected.delete(id);
+  }
+  for (const [id, keys] of opts.ensureParticipants ?? [])
+    expected.get(id)?.participantKeys.push(...keys);
+  let targetNative = 0;
+  let orderChecked = 0;
   const acs = createAcs(opts.connectionString);
 
   /**
@@ -136,6 +161,8 @@ export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
     'message-count': 0,
     'participant-count': 0,
     unattributed: 0,
+    'sender-mapped-after-replay': 0,
+    'out-of-order': 0,
     untimed: 0,
   } as Record<VerifyIssue, number>;
   const add = (f: VerifyFinding): void => {
@@ -176,9 +203,7 @@ export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
       const progress = opts.ledger.threads.get(legacyId)!;
       const want = expected.get(legacyId)!;
       const readers = readersFor(legacyId);
-      let lastError = readers.length
-        ? ''
-        : 'no identity in the ledger participates in this thread';
+      let lastError = readers.length ? '' : 'no identity in the ledger participates in this thread';
 
       // First reader that can open it wins. A Forbidden here is not a finding
       // about the replay, only about who asked.
@@ -194,7 +219,7 @@ export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
           );
           return { legacyId, progress, want, participants, messages, error: null as string | null };
         } catch (e) {
-          lastError = e instanceof Error ? e.message : String(e);
+          lastError = e instanceof Error ? e.name : 'Target read failed';
         }
       }
 
@@ -226,7 +251,26 @@ export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
 
       // Only messages we put there count. ACS emits its own control messages
       // when participants are added, and those are not replay failures.
-      const replayed = messages.filter((m) => m.type === 'text' || m.type === 'html');
+      const posts = messages.filter((m) => m.type === 'text' || m.type === 'html');
+      const replayed = posts.filter((m) => m.metadata?.replayed === 'true');
+      targetNative += posts.length - replayed.length;
+      if (replayed.length > 1 && orderChecked < sample) {
+        orderChecked++;
+        // ACS returns newest first. Reverse before comparing original times.
+        const ordered = [...replayed].reverse();
+        if (ordered.every((m) => m.sequenceId && /^\d+$/.test(m.sequenceId)))
+          ordered.sort((a, b) => Number(BigInt(a.sequenceId!) - BigInt(b.sequenceId!)));
+        const times = ordered.map((m) => Date.parse(m.metadata?.originalCreatedOn ?? ''));
+        if (times.some((v, i) => !Number.isFinite(v) || (i > 0 && v < times[i - 1]!))) {
+          threadClean = false;
+          add({
+            issue: 'out-of-order',
+            legacyThreadId: legacyId,
+            targetThreadId: progress.target,
+            summary: 'Invalid or decreasing original timestamps',
+          });
+        }
+      }
       if (replayed.length !== want.messages) {
         threadClean = false;
         add({
@@ -238,19 +282,46 @@ export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
         });
       }
 
-      // The migrator identity creates the thread, so it is a participant too.
-      if (participants.length < want.participants) {
+      const mapped = new Set(want.participantKeys.map((k) => opts.ledger.identities.get(k) ?? k));
+      const actual = new Set(participants.filter((id) => !opts.ledger.migrators.has(id)));
+      // Only someone missing is a defect: they get Forbidden when they reply.
+      // Extra members are normal once the host app is live (staff added after
+      // cutover, a migrator the ledger never recorded), so they are counted only.
+      const missing = [...mapped].filter((k) => !actual.has(k)).length;
+      if (missing) {
         threadClean = false;
         add({
           issue: 'participant-count',
           legacyThreadId: legacyId,
           targetThreadId: progress.target,
-          summary: `thread ${legacyId}: source has ${want.participants} participant(s), target has ${participants.length}`,
-          detail: { source: want.participants, target: participants.length },
+          summary: `thread ${legacyId}: ${missing} expected participant(s) missing on target`,
+          detail: {
+            source: mapped.size,
+            target: actual.size,
+            missing,
+            extra: [...actual].filter((k) => !mapped.has(k)).length,
+          },
         });
       }
 
-      const unattributed = replayed.filter((m) => !m.metadata?.originalSenderUserId).length;
+      let unattributed = 0;
+      let mappedLater = 0;
+      for (const m of replayed) {
+        const id = m.metadata?.originalMessageId;
+        if (m.metadata?.originalSenderUserId || (id && want.systemMessages.has(id))) continue;
+        if (id && opts.ledger.unmapped.get(legacyId)?.has(id)) mappedLater++;
+        else unattributed++;
+      }
+      if (mappedLater) {
+        threadClean = false;
+        add({
+          issue: 'sender-mapped-after-replay',
+          legacyThreadId: legacyId,
+          targetThreadId: progress.target,
+          summary: `Sender mapped after replay for ${mappedLater} message(s)`,
+          detail: { count: mappedLater },
+        });
+      }
       if (unattributed > 0) {
         threadClean = false;
         add({
@@ -282,6 +353,8 @@ export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
   }
 
   return {
+    targetNative,
+    orderChecked,
     threadsChecked: legacyIds.length,
     threadsClean: clean,
     findings,
@@ -292,6 +365,8 @@ export async function migrateVerify(opts: VerifyOpts): Promise<VerifyReport> {
 export function formatVerify(report: VerifyReport): string {
   const lines = ['threadvault migrate verify', ''];
   lines.push(`  threads in source   ${report.threadsChecked}`);
+  lines.push(`  target-native       ${report.targetNative}`);
+  lines.push(`  order checked       ${report.orderChecked}`);
   lines.push(`  verified clean      ${report.threadsClean}`);
   lines.push('');
   for (const issue of Object.keys(VERIFY_ISSUES) as VerifyIssue[]) {

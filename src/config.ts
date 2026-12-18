@@ -1,3 +1,4 @@
+import type { Rules } from './migrate/prepare.ts';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -17,6 +18,7 @@ export type HostMapping = {
 
 export type ThreadvaultConfig = {
   host?: HostMapping;
+  remap?: Rules;
 };
 
 const HOST_KEYS: (keyof HostMapping)[] = [
@@ -68,7 +70,30 @@ export function loadConfig(configPath?: string): ThreadvaultConfig {
     if (raw == null) return {};
     if (typeof raw !== 'object') throw new Error(`${path}: expected a mapping`);
     const host = (raw as { host?: unknown }).host;
-    return { host: asMapping(host) };
+    const remap = (raw as ThreadvaultConfig).remap;
+    if (remap !== undefined) {
+      if (!remap || typeof remap !== 'object' || Array.isArray(remap))
+        throw new Error('Expected remap mapping');
+      for (const [k, v] of Object.entries(remap)) {
+        const ok =
+          k === 'ensureSystem'
+            ? typeof v === 'boolean'
+            : ['dropIds', 'foldIds'].includes(k)
+              ? Array.isArray(v) && v.every((x) => typeof x === 'string' && x.length > 0)
+              : [
+                  'mapQuery',
+                  'mapTsv',
+                  'systemQuery',
+                  'seedQuery',
+                  'foldDisplayName',
+                  'ensureQuery',
+                ].includes(k) &&
+                typeof v === 'string' &&
+                v.trim();
+        if (!ok) throw new Error('Invalid remap setting');
+      }
+    }
+    return { host: asMapping(host), remap };
   }
 
   if (configPath) throw new Error(`config not found: ${configPath}`);

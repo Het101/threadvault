@@ -1,9 +1,9 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src/cli.ts'],
+  entry: ['src/cli.ts', 'src/migrate.ts'],
   format: ['esm'],
-  dts: false,
+  dts: { entry: ['src/migrate.ts'] },
   clean: true,
   // On, so the dynamic imports in cli.ts survive into the output. Bundling to
   // a single file resolves import() at build time and hoists it back to a

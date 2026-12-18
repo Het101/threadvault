@@ -26,6 +26,7 @@ export async function migrateRehearse(opts: {
   /** The UUID attribution is asserted against. Defaults to a random one. */
   nonSystemOurUserId?: string;
   keep?: boolean;
+  quiet?: boolean;
   /**
    * Create the two identities this needs, then delete them again.
    *
@@ -61,11 +62,12 @@ export async function migrateRehearse(opts: {
     return u.communicationUserId;
   }
 
-  const systemAcsId = await identityFor(opts.systemAcsId, "system-acs-id");
-  const nonSystemAcsId = await identityFor(opts.nonSystemAcsId, "non-system-acs-id");
+  const systemAcsId = await identityFor(opts.systemAcsId, 'system-acs-id');
+  const nonSystemAcsId = await identityFor(opts.nonSystemAcsId, 'non-system-acs-id');
   const nonSystemOurUserId = opts.nonSystemOurUserId ?? randomUUID();
   if (minted.length) {
-    log(`rehearse: minted ${minted.length} identity(ies) for this run; they are removed at the end`);
+    if (!opts.quiet)
+      log(`rehearse: minted ${minted.length} identity(ies) for this run; they are removed at the end`);
   }
 
   const sysChat = await acs.chatFor(systemAcsId);
@@ -81,8 +83,8 @@ export async function migrateRehearse(opts: {
     await tc.addParticipants({
       participants: [
         { id: { communicationUserId: systemAcsId } },
-        { id: { communicationUserId: nonSystemAcsId } }
-      ]
+        { id: { communicationUserId: nonSystemAcsId } },
+      ],
     });
 
     // Check assertion 4: participant count
@@ -93,15 +95,18 @@ export async function migrateRehearse(opts: {
 
     // Send a message as system but attributed to non-system user
     const originalTime = '2022-01-01T12:00:00Z';
-    const msgRes = await tc.sendMessage({
-      content: 'Rehearsal message',
-    }, {
-      metadata: {
-        originalSenderUserId: nonSystemOurUserId,
-        originalCreatedOn: originalTime,
-        replayed: 'true'
-      }
-    });
+    const msgRes = await tc.sendMessage(
+      {
+        content: 'Rehearsal message',
+      },
+      {
+        metadata: {
+          originalSenderUserId: nonSystemOurUserId,
+          originalCreatedOn: originalTime,
+          replayed: 'true',
+        },
+      },
+    );
 
     // Read it back
     const msg = await tc.getMessage(msgRes.id);
@@ -109,7 +114,7 @@ export async function migrateRehearse(opts: {
     // Check assertion 1: timestamp
     const resolvedTime = resolveSentAt({
       createdOn: msg.createdOn?.toISOString(),
-      metadata: msg.metadata
+      metadata: msg.metadata,
     });
     if (new Date(resolvedTime).getTime() !== new Date(originalTime).getTime()) {
       throw new Error(`Assertion 1 failed: timestamp did not resolve to ${originalTime}`);
@@ -125,18 +130,18 @@ export async function migrateRehearse(opts: {
     const nonSysChat = await acs.chatFor(nonSystemAcsId);
     const nonSysTc = nonSysChat.getChatThreadClient(threadId);
     await nonSysTc.sendMessage({
-      content: 'I can reply!'
+      content: 'I can reply!',
     });
 
-    log('rehearse: all 4 assertions passed.');
+    if (!opts.quiet) log('rehearse: all 4 assertions passed.');
   } finally {
     // Only ever the thread this run created. Nothing else in the resource is
     // listed, touched or removed.
     if (!opts.keep && threadId) {
       await sysChat.deleteChatThread(threadId);
-      log(`rehearse: cleaned up thread ${threadId}`);
+      if (!opts.quiet) log(`rehearse: cleaned up thread ${threadId}`);
     } else if (threadId) {
-      log(`rehearse: kept thread ${threadId}`);
+      if (!opts.quiet) log(`rehearse: kept thread ${threadId}`);
     }
     // Identities go after the thread, and only ones minted here. A failure to
     // remove one must not mask the assertion failure that brought us here.
@@ -144,7 +149,7 @@ export async function migrateRehearse(opts: {
       await acs.identity.deleteUser(u).catch(() => undefined);
     }
     if (minted.length && !opts.keep) {
-      log(`rehearse: removed ${minted.length} minted identity(ies)`);
+      if (!opts.quiet) log(`rehearse: removed ${minted.length} minted identity(ies)`);
     }
   }
 }

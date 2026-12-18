@@ -1,3 +1,4 @@
+import { createGunzip } from 'node:zlib';
 import { createReadStream } from 'node:fs';
 import { logError } from '../log.ts';
 import { parseRec, type Rec } from './types.ts';
@@ -12,10 +13,18 @@ import { parseRec, type Rec } from './types.ts';
  */
 async function* jsonlLines(path: string): AsyncGenerator<string> {
   let rest = '';
-  for await (const chunk of createReadStream(path, 'utf8') as AsyncIterable<string>) {
-    const parts = (rest + chunk).split('\n');
-    rest = parts.pop() ?? '';
-    for (const p of parts) yield p.endsWith('\r') ? p.slice(0, -1) : p;
+  const file = createReadStream(path);
+  const input = path.endsWith('.gz') ? file.pipe(createGunzip()) : file;
+  if (input !== file) file.on('error', (err) => input.destroy(err));
+  input.setEncoding('utf8');
+  try {
+    for await (const chunk of input as AsyncIterable<string>) {
+      const parts = (rest + chunk).split('\n');
+      rest = parts.pop() ?? '';
+      for (const p of parts) yield p.endsWith('\r') ? p.slice(0, -1) : p;
+    }
+  } finally {
+    file.destroy();
   }
   if (rest) yield rest.endsWith('\r') ? rest.slice(0, -1) : rest;
 }
@@ -25,7 +34,7 @@ async function* jsonlLines(path: string): AsyncGenerator<string> {
  * skipped — one bad byte must not abort a multi-hour replay, and the line
  * number must never be a line body (PHI).
  */
-export async function* sourceJsonlFile(path: string): AsyncIterable<Rec> {
+export async function* sourceJsonlFile(path: string, strict = false): AsyncIterable<Rec> {
   let lineNo = 0;
   let skipped = 0;
   try {
@@ -34,6 +43,7 @@ export async function* sourceJsonlFile(path: string): AsyncIterable<Rec> {
       if (!line.trim()) continue;
       const rec = parseRec(line);
       if (!rec) {
+        if (strict) throw new Error('Invalid extract record at line ' + lineNo);
         skipped++;
         logError(`${path}: skipping unparseable line ${lineNo}`);
         continue;

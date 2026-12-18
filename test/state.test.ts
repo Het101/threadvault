@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { gzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { ReplayLedger } from '../src/migrate/state.ts';
 
@@ -119,4 +120,35 @@ describe('ReplayLedger.open error handling', () => {
     // yet" — that would silently restart a replay and duplicate the estate.
     expect(() => ReplayLedger.open(dir)).toThrow();
   });
+});
+
+it('keeps delivered ids after closing and reopening', async () => {
+  const file = tmpPath();
+  const ledger = ReplayLedger.open(file);
+  try {
+    ledger.recordThread('a', { target: 'b', messages: 1, done: false }, ['1']);
+    ledger.recordThread('a', { target: 'b', messages: 1, done: true });
+  } finally {
+    ledger.close();
+  }
+  expect([...ReplayLedger.read(file).sent.get('a')!]).toEqual(['1']);
+});
+
+it('reads a gzip ledger but refuses to append to one', () => {
+  const file = tmpPath() + '.gz';
+  const lines = ['{"t":"identity","old":"a","new":"b"}\n', '{"t":"thread","legacy":"k","target":"t","messages":0,"done":true}\n'];
+  writeFileSync(file, Buffer.concat(lines.map((l) => gzipSync(l))));
+  expect(ReplayLedger.read(file).isDone('k')).toBe(true);
+  expect(() => ReplayLedger.open(file)).toThrow(/plain \.jsonl/);
+});
+
+it('retiring one migrator in a merged ledger keeps the other active', () => {
+  const file = tmpPath();
+  writeFileSync(
+    file,
+    ['{"t":"migrator","id":"a"}', '{"t":"migrator","id":"b"}', '{"t":"migrator","id":"a","retired":true}', ''].join('\n'),
+  );
+  const ledger = ReplayLedger.read(file);
+  expect(ledger.migrator).toBe('b');
+  expect([...ledger.migrators].sort()).toEqual(['a', 'b']);
 });

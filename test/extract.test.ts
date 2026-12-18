@@ -13,7 +13,11 @@ vi.mock('../src/acs/client.ts', () => ({
     chatFor: vi.fn().mockResolvedValue({
       listChatThreads: async function* () {
         if (listFails) throw new Error(listFails);
-        for (const id of Object.keys(behaviour)) yield { id };
+        for (const id of Object.keys(behaviour))
+          yield {
+            id,
+            lastMessageReceivedOn: id === 'recent' ? new Date('2026-01-01T00:00:00Z') : undefined,
+          };
       },
       getChatThreadClient: (threadId: string) => ({
         getProperties: async () => {
@@ -135,4 +139,22 @@ describe('extractAcs', () => {
     const key = (r: Rec) => `${r.legacyThreadId}|${r.kind}`;
     expect(pooled.map(key).sort()).toEqual(serial.map(key).sort());
   });
+});
+
+it('keeps the margin boundary and explicit quiet threads', async () => {
+  behaviour.recent = behaviour.quiet = behaviour.excluded = 'ok';
+  const rows: Rec[] = [];
+  for await (const row of extractAcs({
+    connectionString: 'mock',
+    readerAcsId: 'reader',
+    changedSince: '2026-01-01T01:00:00Z',
+    alsoThreadIds: ['quiet'],
+  }))
+    rows.push(row);
+  expect(
+    rows
+      .filter((r) => r.kind === 'thread')
+      .map((r) => r.legacyThreadId)
+      .sort(),
+  ).toEqual(['quiet', 'recent']);
 });

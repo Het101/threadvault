@@ -1,3 +1,6 @@
+import { open } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { lookup } from 'node:dns';
 import { promisify } from 'node:util';
 import pg from 'pg';
@@ -54,22 +57,57 @@ export function statementTimeoutMs(): number {
   const raw = process.env.PG_STATEMENT_TIMEOUT_MS;
   if (raw === undefined || raw === '') return 120_000;
   const ms = Number(raw);
-  if (!Number.isInteger(ms) || ms < 0) throw new Error(`PG_STATEMENT_TIMEOUT_MS must be a whole number of milliseconds, got "${raw}"`);
+  if (!Number.isInteger(ms) || ms < 0)
+    throw new Error(`PG_STATEMENT_TIMEOUT_MS must be a whole number of milliseconds, got "${raw}"`);
   return ms;
+}
+
+// Match the configured DNS alias, before resolveOnce replaces it with an IP.
+async function passfile(fields: string[]): Promise<string> {
+  const path = process.env.PGPASSFILE || join(homedir(), '.pgpass');
+  const file = await open(path, 'r').catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== 'ENOENT') throw e;
+    return undefined;
+  });
+  if (!file) return '';
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || (process.platform !== 'win32' && info.mode & 0o077)) return '';
+    for (const line of (await file.readFile('utf8')).split(/\r?\n/)) {
+      if (!line || line.startsWith('#')) continue;
+      const parts: string[] = [];
+      let field = '';
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] === '\\' && i + 1 < line.length) field += line[++i];
+        else if (line[i] === ':' && parts.length < 4) {
+          parts.push(field);
+          field = '';
+        } else field += line[i];
+      }
+      if (fields.every((v, i) => parts[i] === '*' || parts[i] === v)) return field;
+    }
+    return '';
+  } finally {
+    await file.close();
+  }
 }
 
 export async function pgConfigFor(url: string): Promise<PgConfig> {
   const u = new URL(url);
   const host = u.hostname;
-  const tls = sslFor(host);
+  const servername = process.env.PG_TLS_SERVERNAME?.trim();
+  const tls = servername ? { rejectUnauthorized: true } : sslFor(host);
+  const user = decodeURIComponent(u.username);
+  const database = decodeURIComponent(u.pathname.slice(1));
   return {
-    user: decodeURIComponent(u.username),
-    password: decodeURIComponent(u.password),
+    user,
+    password:
+      decodeURIComponent(u.password) || (await passfile([host, u.port || '5432', database, user])),
     host: await resolveOnce(host),
     port: Number(u.port || 5432),
     database: decodeURIComponent(u.pathname.replace(/^\//, '')),
     statement_timeout: statementTimeoutMs(),
-    ssl: tls === false ? false : { ...tls, servername: host },
+    ssl: tls === false ? false : { ...tls, servername: servername || host },
   };
 }
 
