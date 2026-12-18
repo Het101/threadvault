@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { compare, indexMessages, oldestFirst, summary } from './incremental.ts';
+import { asCommunicationUserId, belongsToResource } from '../acs/identity.ts';
 import { createAcs, probeResource } from '../acs/client.ts';
 import { isKnownGuid, resolveOriginalSenderUserId } from '../acs/identity.ts';
 import { withRetry } from '../acs/retry.ts';
@@ -8,16 +11,6 @@ import { ReplayLedger } from './state.ts';
 type BufferedParticipant = {
   id: { communicationUserId: string };
   displayName?: string;
-};
-
-type BufferedMessage = {
-  content: string;
-  senderDisplayName: string | undefined;
-  metadata: Record<string, string>;
-  /** Target-resource identity to send as, if this sender was mapped. */
-  senderAcsId: string | null;
-  createdOn: string;
-  sequenceId: string;
 };
 
 /**
@@ -40,19 +33,7 @@ async function alreadyLanded(
   return false;
 }
 
-/**
- * Oldest first. ACS lists a thread's messages newest first, so an extract holds
- * them in that order, and a replay that kept it put every conversation upside
- * down: hosts order by arrival, not by the original time in the metadata.
- * Original time first, the source's sequence as the tie-break.
- */
-function oldestFirst(a: BufferedMessage, b: BufferedMessage): number {
-  const t = Date.parse(a.createdOn) - Date.parse(b.createdOn);
-  if (t) return t;
-  return (Number(a.sequenceId) || 0) - (Number(b.sequenceId) || 0);
-}
-
-async function* refuseOmittedBodies(src: AsyncIterable<Rec>): AsyncGenerator<Rec> {
+async function* refuseOmittedBodies(src: AsyncIterable<Rec> | Rec[]): AsyncGenerator<Rec> {
   for await (const rec of src) {
     if (rec.kind === 'message' && rec.bodiesOmitted) {
       throw new Error(
@@ -65,6 +46,12 @@ async function* refuseOmittedBodies(src: AsyncIterable<Rec>): AsyncGenerator<Rec
 }
 
 export type ApplyOpts = {
+  incremental?: boolean;
+  adminAcsId?: string;
+  force?: boolean;
+  quiet?: boolean;
+  workers?: number;
+  reopen?: () => AsyncIterable<Rec>;
   connectionString: string;
   sourceStream: AsyncIterable<Rec>;
   targetResourceGuid: string;
@@ -91,6 +78,7 @@ export type ApplyOpts = {
 };
 
 export type ApplyStats = {
+  incremental?: ReturnType<typeof compare>['report'];
   threads: number;
   participants: number;
   /** Of `participants`, those added by ensureParticipants, not the source. */
@@ -129,16 +117,13 @@ function identityKey(ourUserId: string | null, acsId: string): string {
  * message as the migrator — exactly the wrong-author defect `doctor` check 3
  * reports.
  */
-function senderIdentity(
-  ledger: ReplayLedger,
-  rec: Extract<Rec, { kind: 'message' }>,
-): string | null {
+function senderIdentity(ledger: ReplayLedger, rec: Extract<Rec, { kind: 'message' }>): string | null {
   const ours = rec.ourSenderUserId?.trim() || resolveOriginalSenderUserId({ metadata: rec.metadata });
   if (ours) {
     const hit = ledger.identities.get(ours);
     if (hit) return hit;
   }
-  return rec.senderAcsId ? ledger.identities.get(rec.senderAcsId) ?? null : null;
+  return rec.senderAcsId ? (ledger.identities.get(rec.senderAcsId) ?? null) : null;
 }
 
 function replayMetadata(rec: Extract<Rec, { kind: 'message' }>): Record<string, string> {
@@ -219,7 +204,116 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
   // thread, from the right person, at the right time: convincing, and not
   // recoverable without re-extracting. Refused at the stream so that both the
   // dry run and the commit path hit it, and the dry run hits it first.
-  const source = refuseOmittedBodies(opts.sourceStream);
+  let source = refuseOmittedBodies(opts.sourceStream);
+  const workers = opts.workers ?? 1;
+  if (!Number.isSafeInteger(workers) || workers < 1 || workers > 64)
+    throw new Error('--workers must be 1 to 64');
+  if (opts.force && !opts.incremental) throw new Error('--force requires --incremental');
+  const acs = createAcs(opts.connectionString);
+  const admin = opts.adminAcsId;
+  if (admin && !belongsToResource(admin, probe.guid))
+    throw new Error('--admin-acs-id must belong to the target');
+  const originalActor = ledger.migrator;
+  // Legacy unfinished records lack an actor. Never assume a migrator
+  // minted on this pass created a thread from a previous pass.
+  const sourceActor = (id: string) => {
+    const actor = ledger.actors.get(id);
+    if (originalActor && (actor === originalActor || (!actor && !ledger.isDone(id))))
+      return originalActor;
+    if (!admin)
+      throw new Error(
+        'Resuming with a different migrator requires --admin-acs-id for an existing member',
+      );
+    return admin;
+  };
+  const rosters = new Map<string, Set<string>>();
+  async function roster(id: string) {
+    const actor = sourceActor(id);
+    const reader = (await acs.chatFor(actor)).getChatThreadClient(ledger.threads.get(id)!.target);
+    const ids = await withRetry('listParticipants', async () => {
+      const result = new Set<string>();
+      for await (const p of reader.listParticipants()) {
+        const user = asCommunicationUserId(p.id);
+        if (user) result.add(user);
+      }
+      return result;
+    });
+    if (actor === admin && !ids.has(actor))
+      throw new Error('--admin-acs-id is not a member of a selected thread');
+    return ids;
+  }
+  const recovered = new Map<string, string[]>();
+  async function recover(id: string) {
+    const p = ledger.threads.get(id)!;
+    const tc = (await acs.chatFor(sourceActor(id))).getChatThreadClient(p.target);
+    const ids: string[] = [];
+    for await (const m of tc.listMessages()) {
+      if (m.metadata?.replayed !== 'true') continue;
+      if (!m.metadata.originalMessageId)
+        throw new Error('Cannot establish legacy prefix: missing target ID');
+      ids.push(m.metadata.originalMessageId);
+    }
+    // The target can be ahead of the ledger: a run killed after a send landed
+    // but before its ledger line was written. The target is the truth then.
+    // Behind it, or with duplicates, it is not a history we can resume from.
+    if (ids.length < p.messages || new Set(ids).size !== ids.length) {
+      throw new Error(
+        `Cannot establish legacy prefix for ${id}: target holds ${ids.length} replayed message(s), ledger expects ${p.messages}`,
+      );
+    }
+    recovered.set(id, ids.reverse());
+  }
+  let resume = new Set<string>();
+  const skip = (id: string) => ledger.isDone(id) && !resume.has(id);
+  const delivered = (id: string) => new Set(recovered.get(id) ?? ledger.sent.get(id));
+  let total: number | undefined;
+  if (opts.reopen && !opts.incremental && opts.commit && !opts.quiet) {
+    total = 0;
+    for await (const rec of refuseOmittedBodies(opts.reopen()))
+      if (rec.kind === 'thread' && !skip(rec.legacyThreadId)) total++;
+  }
+  if (opts.incremental) {
+    if (!opts.ledger) throw new Error('--incremental requires --state');
+    const buffered: Rec[] = [];
+    const input = source;
+    async function* remember() {
+      for await (const row of input) {
+        if (!opts.reopen) buffered.push(row);
+        yield row;
+      }
+    }
+    const index = await indexMessages(remember());
+    if (!index.size) throw new Error('No records read for incremental apply');
+    const stale = [...index.keys()].filter((id) => {
+      const p = ledger.threads.get(id);
+      return p && delivered(id).size !== p.messages;
+    });
+    for (let i = 0; i < stale.length; i += 8) await Promise.all(stale.slice(i, i + 8).map(recover));
+    const delta = compare(index, ledger, recovered);
+    stats.incremental = delta.report;
+    resume = delta.resume;
+    total = resume.size + delta.report.newThreads;
+    if (!opts.quiet) log(summary(delta.report));
+    if (!opts.force && (delta.report.prefixMismatches || delta.report.shrunk)) {
+      throw new Error(summary(delta.report) + '. Review changed history before using --force');
+    }
+    for (const id of resume) sourceActor(id);
+    // Preflight every invitation before dispatching any new thread.
+    for (const id of resume) {
+      try {
+        rosters.set(id, await roster(id));
+      } catch {
+        throw new Error('Cannot read target members. Check --admin-acs-id and target access');
+      }
+    }
+    if (opts.commit) {
+      for (const [id, ids] of recovered) {
+        if (!resume.has(id))
+          ledger.recordThread(id, { ...ledger.threads.get(id)!, messages: ids.length }, ids);
+      }
+    }
+    source = refuseOmittedBodies(opts.reopen ? opts.reopen() : buffered);
+  }
 
   const ensure = opts.ensureParticipants ?? new Map<string, string[]>();
   const seenThreads = new Set<string>();
@@ -233,6 +327,10 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     }
   };
 
+  if (opts.incremental && opts.commit && total === 0) {
+    stats.threadsResumed = stats.incremental?.unchanged ?? 0;
+    return stats;
+  }
   if (!opts.commit) {
     // Compared through the ledger, so a seeded key and the source key it
     // resolves to count once. Keys the ledger has not seen are compared as
@@ -242,21 +340,27 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     for await (const rec of source) {
       if (rec.kind === 'thread') {
         seenThreads.add(rec.legacyThreadId);
-        if (ledger.isDone(rec.legacyThreadId)) stats.threadsResumed++;
+        if (skip(rec.legacyThreadId)) stats.threadsResumed++;
         else stats.threads++;
       } else if (rec.kind === 'participant') {
         const keys = sourceKeys.get(rec.legacyThreadId) ?? new Set<string>();
         keys.add(resolve(identityKey(rec.ourUserId, rec.acsId)));
         sourceKeys.set(rec.legacyThreadId, keys);
-        if (!ledger.isDone(rec.legacyThreadId)) stats.participants++;
+        if (!skip(rec.legacyThreadId)) stats.participants++;
       } else if (rec.kind === 'message') {
-        if (ledger.isDone(rec.legacyThreadId)) stats.messagesAlreadySent++;
+        if (
+          skip(rec.legacyThreadId) ||
+          (opts.incremental &&
+            (ledger.sent.get(rec.legacyThreadId)?.has(rec.messageId) ||
+              recovered.get(rec.legacyThreadId)?.includes(rec.messageId)))
+        )
+          stats.messagesAlreadySent++;
         else if (isReplayable(rec)) stats.messages++;
         else stats.skipped++;
       }
     }
     for (const [legacyId, keys] of ensure) {
-      if (!seenThreads.has(legacyId) || ledger.isDone(legacyId)) continue;
+      if (!seenThreads.has(legacyId) || skip(legacyId)) continue;
       const have = sourceKeys.get(legacyId) ?? new Set<string>();
       for (const k of new Set(keys.map(resolve))) {
         if (!have.has(k)) stats.participantsEnsured++;
@@ -271,14 +375,14 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     const resumeNote = stats.threadsResumed
       ? ` Skipping ${stats.threadsResumed} thread(s) a previous run already finished.`
       : '';
-    log(
-      `Dry run: would replay ${stats.threads} thread(s), ${stats.participants} participant(s)${ensureNote}, ` +
-        `${stats.messages} message(s)${skipNote}.${resumeNote} Pass --commit to write.`,
-    );
+    if (!opts.quiet)
+      log(
+        `Dry run: would replay ${stats.threads} thread(s), ${stats.participants} participant(s)${ensureNote}, ` +
+          `${stats.messages} message(s)${skipNote}.${resumeNote} Pass --commit to write.`,
+      );
     return stats;
   }
 
-  const acs = createAcs(opts.connectionString);
   // A thread only accepts participants from its members, and the migrator
   // created every thread. A re-run that minted a fresh migrator would be
   // refused (403) on each thread an earlier run left half done, so reuse the
@@ -294,189 +398,245 @@ export async function migrateApply(opts: ApplyOpts): Promise<ApplyStats> {
     );
   });
 
-  const getOrMintIdentity = async (key: string): Promise<string> => {
+  // One event loop owns the append-only ledger. Every lane awaits its
+  // predecessor, and identity requests share a single in-flight promise.
+  const pending = new Map<string, Promise<string>>();
+  const getOrMintIdentity = (key: string) => {
     const hit = ledger.identities.get(key);
-    if (hit) return hit;
-    const u = await withRetry(`createUser ${key}`, () => acs.identity.createUser());
-    ledger.recordIdentity(key, u.communicationUserId);
-    stats.identitiesMinted++;
-    return u.communicationUserId;
+    if (hit) return Promise.resolve(hit);
+    const active = pending.get(key);
+    if (active) return active;
+    const task = withRetry('createUser', () => acs.identity.createUser())
+      .then((u) => {
+        ledger.recordIdentity(key, u.communicationUserId);
+        stats.identitiesMinted++;
+        return u.communicationUserId;
+      })
+      .finally(() => pending.delete(key));
+    pending.set(key, task);
+    return task;
   };
 
-  let bufferParticipants: BufferedParticipant[] = [];
-  let bufferMessages: BufferedMessage[] = [];
-  let currentLegacyThreadId: string | null = null;
-
-  const flushThread = async () => {
-    const legacyId = currentLegacyThreadId;
-    const reset = () => {
-      bufferParticipants = [];
-      bufferMessages = [];
-      currentLegacyThreadId = null;
-    };
-    if (!legacyId) return reset();
-
-    const progress = ledger.threads.get(legacyId);
-    if (!progress) return reset();
-
-    const targetThreadId = progress.target;
-    // Messages this thread already delivered on an earlier run. Sending them
-    // again is the duplicate-estate failure the ledger exists to prevent.
-    const alreadySent = progress.messages;
-
-    log(
-      `Flushing thread ${legacyId} to target ${targetThreadId}` +
-        (alreadySent ? ` (resuming after ${alreadySent} message(s))` : ''),
+  type Thread = Extract<Rec, { kind: 'thread' }>;
+  type Message = Extract<Rec, { kind: 'message' }>;
+  type Group = {
+    thread: Thread;
+    participants: Extract<Rec, { kind: 'participant' }>[];
+    messages: Message[];
+  };
+  const create = async (thread: Thread) => {
+    const id = thread.legacyThreadId;
+    const res = await withRetry('createThread', () =>
+      migratorChat.createChatThread({ topic: thread.topic }),
     );
-    const tc = migratorChat.getChatThreadClient(targetThreadId);
-
-    // Ensured participants join the source ones, once each, so a key the
-    // source already lists (or that resolves to the same identity) is not
-    // added twice.
-    const onSource = new Set(bufferParticipants.map((p) => p.id.communicationUserId));
-    let ensuredHere = 0;
+    if (!res.chatThread?.id) {
+      logError('Failed to create target thread');
+      return false;
+    }
+    ledger.recordThread(
+      id,
+      { target: res.chatThread.id, messages: 0, done: false },
+      undefined,
+      migratorId,
+    );
+    return true;
+  };
+  const started = Date.now();
+  let completed = 0;
+  let lastLog = started;
+  async function flush(group: Group, existing: boolean) {
+    const legacyId = group.thread.legacyThreadId;
+    if (!existing && workers > 1 && !(await create(group.thread))) return;
+    const progress = ledger.threads.get(legacyId)!;
+    const target = progress.target;
+    const tc = migratorChat.getChatThreadClient(target);
+    const rows = group.messages.sort(oldestFirst);
+    if (existing && delivered(legacyId).size !== progress.messages) {
+      await recover(legacyId);
+      if (recovered.get(legacyId)!.some((m, i) => rows[i]?.messageId !== m)) {
+        throw new Error('Legacy prefix mismatch: use incremental plan to inspect changes');
+      }
+    }
+    const sent = delivered(legacyId);
+    const todo = rows.filter((m) => !sent.has(m.messageId));
+    stats.messagesAlreadySent += rows.length - todo.length;
+    const members = new Set<string>();
+    if (existing) {
+      const actor = sourceActor(legacyId);
+      const reader = actor === migratorId ? tc : (await acs.chatFor(actor)).getChatThreadClient(target);
+      for (const id of rosters.get(legacyId) ?? (await roster(legacyId))) members.add(id);
+      if (actor !== migratorId && !members.has(migratorId)) {
+        const result = await withRetry('join migrator', () =>
+          reader.addParticipants({
+            participants: [{ id: { communicationUserId: migratorId } }],
+          }),
+        );
+        if (result?.invalidParticipants?.length)
+          throw new Error('Could not join migrator with --admin-acs-id');
+        members.add(migratorId);
+      }
+      ledger.recordThread(
+        legacyId,
+        { ...progress, messages: sent.size, done: false },
+        recovered.get(legacyId),
+        migratorId,
+      );
+      // A run killed between a landed send and its ledger line leaves the
+      // target one message ahead of a ledger that still agrees with itself.
+      // Sends are serial per thread, so only the first pending one can be it.
+      const first = todo[0];
+      if (
+        !progress.done &&
+        first &&
+        (await withRetry('listMessages', () => alreadyLanded(tc, first.messageId)))
+      ) {
+        todo.shift();
+        sent.add(first.messageId);
+        stats.messagesAlreadySent++;
+        ledger.recordThread(
+          legacyId,
+          { target, messages: sent.size, done: false },
+          [first.messageId],
+          migratorId,
+          replayMetadata(first).originalSenderUserId ? undefined : [first.messageId],
+        );
+      }
+    }
+    stats.threads++;
+    const wanted = new Map<string, BufferedParticipant>();
+    // A resumed thread may have intentionally removed historical participants.
+    // Only restore the original roster if the initial join may have been interrupted.
+    for (const p of group.participants) {
+      if (existing && (progress.done || progress.messages) && !p.ensured) continue;
+      const id = await getOrMintIdentity(identityKey(p.ourUserId, p.acsId));
+      wanted.set(id, { id: { communicationUserId: id }, displayName: p.displayName || undefined });
+    }
     for (const key of ensure.get(legacyId) ?? []) {
       const id = await getOrMintIdentity(key);
-      if (onSource.has(id)) continue;
-      onSource.add(id);
-      bufferParticipants.push({ id: { communicationUserId: id } });
-      ensuredHere++;
+      if (!wanted.has(id) && !members.has(id)) stats.participantsEnsured++;
+      if (!wanted.has(id)) wanted.set(id, { id: { communicationUserId: id } });
     }
-
-    // Participants are added before any message, so a thread that has already
-    // delivered one has its participants in place.
-    if (alreadySent === 0) {
-      stats.participantsEnsured += ensuredHere;
-      const batchSize = 50;
-      for (let i = 0; i < bufferParticipants.length; i += batchSize) {
-        const pBatch = bufferParticipants.slice(i, i + batchSize);
-        await withRetry(`addParticipants ${targetThreadId}`, () =>
-          tc.addParticipants({ participants: pBatch }),
-        );
-        stats.participants += pBatch.length;
+    if (existing) {
+      for (const m of todo) {
+        const key =
+          m.ourSenderUserId?.trim() ||
+          resolveOriginalSenderUserId({ metadata: m.metadata }) ||
+          m.senderAcsId;
+        if (!key) continue;
+        const id = await getOrMintIdentity(key);
+        if (!wanted.has(id)) wanted.set(id, { id: { communicationUserId: id } });
       }
     }
-
-    const onThread = new Set(bufferParticipants.map((p) => p.id.communicationUserId));
-    let delivered = alreadySent;
-    // Sorted before slicing, so a resumed thread skips the same oldest
-    // messages it delivered first.
-    bufferMessages.sort(oldestFirst);
-    for (const msg of bufferMessages.slice(alreadySent)) {
-      // Send as the real sender where we have one on this thread, so the ACS
-      // sender and the metadata agree. Sending everything as the migrator is
-      // exactly the misattribution `doctor` check 3 exists to catch.
-      const asSender = msg.senderAcsId && onThread.has(msg.senderAcsId) ? msg.senderAcsId : null;
-      const client = asSender
-        ? (await acs.chatFor(asSender)).getChatThreadClient(targetThreadId)
-        : tc;
+    const missing = [...wanted.values()].filter((p) => !members.has(p.id.communicationUserId));
+    for (let i = 0; i < missing.length; i += 50) {
+      const participants = missing.slice(i, i + 50);
+      const result = await withRetry('addParticipants', () => tc.addParticipants({ participants }));
+      if (result?.invalidParticipants?.length) throw new Error('Target rejected participants');
+      for (const p of participants) members.add(p.id.communicationUserId);
+      stats.participants += participants.length;
+    }
+    for (const msg of todo) {
+      if (!msg.messageId || sent.has(msg.messageId))
+        throw new Error('Missing or duplicate source message ID');
+      const sender = senderIdentity(ledger, msg);
+      const client =
+        sender && members.has(sender) ? (await acs.chatFor(sender)).getChatThreadClient(target) : tc;
+      const metadata = replayMetadata(msg);
       let attempted = false;
-      await withRetry(`sendMessage ${targetThreadId}`, async () => {
-        if (attempted && (await alreadyLanded(client, msg.metadata.originalMessageId))) return;
+      await withRetry('sendMessage', async () => {
+        if (attempted && (await alreadyLanded(client, msg.messageId))) return;
         attempted = true;
         await client.sendMessage(
-          { content: msg.content },
-          { senderDisplayName: msg.senderDisplayName, metadata: msg.metadata },
+          { content: msg.content ?? '' },
+          {
+            senderDisplayName: msg.senderDisplayName || undefined,
+            metadata,
+          },
         );
       });
-      delivered++;
+      sent.add(msg.messageId);
+      ledger.recordThread(
+        legacyId,
+        { target, messages: sent.size, done: false },
+        [msg.messageId],
+        migratorId,
+        metadata.originalSenderUserId ? undefined : [msg.messageId],
+      );
       stats.messages++;
-      ledger.recordThread(legacyId, { target: targetThreadId, messages: delivered, done: false });
     }
-
-    ledger.recordThread(legacyId, { target: targetThreadId, messages: delivered, done: true });
-    reset();
-  };
-
-  log(
-    reused
-      ? `Resuming as migrator ${migratorId}, which created the unfinished threads`
-      : `Starting replay as migrator ${migratorId}`,
-  );
-
-  try {
-    for await (const rec of source) {
-      if (rec.kind === 'thread') {
-        await flushThread();
-        seenThreads.add(rec.legacyThreadId);
-        if (ledger.isDone(rec.legacyThreadId)) {
-          // Already replayed end to end. Do not create it again.
-          stats.threadsResumed++;
-          log(`Skipping thread ${rec.legacyThreadId} — already replayed`);
-          continue;
-        }
-        currentLegacyThreadId = rec.legacyThreadId;
-        log(`Replaying thread ${rec.legacyThreadId}`);
-
-        const resumed = ledger.threads.get(rec.legacyThreadId);
-        if (resumed) {
-          // Created by an earlier run that died before finishing it. Reuse the
-          // thread rather than stranding it and making a second one.
-          stats.threads++;
-          continue;
-        }
-
-        const res = await withRetry(`createThread ${rec.legacyThreadId}`, () =>
-          migratorChat.createChatThread({ topic: rec.topic }),
-        );
-        if (res.chatThread?.id) {
-          ledger.recordThread(rec.legacyThreadId, {
-            target: res.chatThread.id,
-            messages: 0,
-            done: false,
-          });
-          stats.threads++;
-        } else {
-          logError(`Failed to create target thread for ${rec.legacyThreadId}`);
-          currentLegacyThreadId = null;
-        }
-      } else if (rec.kind === 'participant') {
-        if (ledger.isDone(rec.legacyThreadId)) continue;
-        if (!currentLegacyThreadId && ledger.threads.has(rec.legacyThreadId)) {
-          currentLegacyThreadId = rec.legacyThreadId;
-        }
-        const newAcsId = await getOrMintIdentity(identityKey(rec.ourUserId, rec.acsId));
-        bufferParticipants.push({
-          id: { communicationUserId: newAcsId },
-          displayName: rec.displayName || undefined,
-        });
-      } else if (rec.kind === 'message') {
-        if (ledger.isDone(rec.legacyThreadId)) {
-          stats.messagesAlreadySent++;
-          continue;
-        }
-        if (!currentLegacyThreadId && ledger.threads.has(rec.legacyThreadId)) {
-          currentLegacyThreadId = rec.legacyThreadId;
-        }
-        if (!isReplayable(rec)) {
-          stats.skipped++;
-          continue;
-        }
-        bufferMessages.push({
-          content: rec.content ?? '',
-          senderDisplayName: rec.senderDisplayName || undefined,
-          metadata: replayMetadata(rec),
-          senderAcsId: senderIdentity(ledger, rec),
-          createdOn: rec.createdOn,
-          sequenceId: rec.sequenceId,
-        });
-      }
+    ledger.recordThread(legacyId, { target, messages: sent.size, done: true }, undefined, migratorId);
+    completed++;
+    if (!opts.quiet && Date.now() - lastLog >= 30000) {
+      lastLog = Date.now();
+      const elapsed = Math.round((lastLog - started) / 1000);
+      const eta = total ? Math.round((elapsed * (total - completed)) / completed) + 's' : 'unknown';
+      log(
+        `Threads ${completed}/${total ?? '?'}, messages ${stats.messages}, elapsed ${elapsed}s, ETA ${eta}`,
+      );
     }
-    await flushThread();
-    reportUnseenEnsured();
-    log(
-      `Migrate apply completed. Threads: ${stats.threads}, ` +
-        `Participants: ${stats.participants}` +
-        (stats.participantsEnsured ? ` (${stats.participantsEnsured} ensured)` : '') +
-        `, Messages: ${stats.messages}, ` +
-        `Identities minted: ${stats.identitiesMinted}, Control skipped: ${stats.skipped}` +
-        (stats.threadsResumed ? `, Threads already done: ${stats.threadsResumed}` : ''),
+  }
+
+  const lanes = new Map<number, Promise<void>>();
+  const failures: unknown[] = [];
+  let group: Group | undefined;
+  async function schedule() {
+    if (!group) return;
+    const batch = group;
+    group = undefined;
+    const key = batch.thread.legacyThreadId;
+    const existing = originallyPresent.has(key);
+    if (workers === 1) return flush(batch, existing);
+    const lane = createHash('sha256').update(key).digest().readUInt32BE() % workers;
+    const prior = lanes.get(lane);
+    if (prior) await prior;
+    lanes.set(
+      lane,
+      flush(batch, existing).catch((error: unknown) => {
+        failures.push(error);
+      }),
     );
+  }
+  const originallyPresent = new Set(ledger.threads.keys());
+  try {
+    try {
+      for await (const rec of source) {
+        const id = rec.legacyThreadId;
+        if (rec.kind === 'thread') {
+          await schedule();
+          if (seenThreads.has(id)) throw new Error('Duplicate source thread');
+          seenThreads.add(id);
+          if (skip(id)) {
+            stats.threadsResumed++;
+            continue;
+          }
+          if (workers === 1 && !originallyPresent.has(id) && !(await create(rec))) continue;
+          group = { thread: rec, participants: [], messages: [] };
+        } else if (group && group.thread.legacyThreadId === id) {
+          if (rec.kind === 'participant') {
+            if (workers === 1 && !originallyPresent.has(id))
+              await getOrMintIdentity(identityKey(rec.ourUserId, rec.acsId));
+            group.participants.push(rec);
+          } else if (isReplayable(rec)) group.messages.push(rec);
+          else stats.skipped++;
+        } else if (rec.kind === 'message' && skip(id)) stats.messagesAlreadySent++;
+        else if (group) throw new Error('Replay input must be grouped by thread');
+      }
+      await schedule();
+    } finally {
+      await Promise.all(lanes.values());
+    }
+    if (failures.length) throw failures[0];
+    reportUnseenEnsured();
+    if (!opts.quiet)
+      log(
+        `Migrate apply completed. Threads: ${stats.threads}, Participants: ${stats.participants}, Messages: ${stats.messages}, Identities minted: ${stats.identitiesMinted}, Control skipped: ${stats.skipped}, Threads already done: ${stats.threadsResumed}`,
+      );
     return stats;
   } finally {
     const unfinished = ledger.unfinishedThreads();
     if (unfinished) {
-      log(`Keeping migrator ${migratorId}: a re-run needs it to finish ${unfinished} thread(s)`);
+      if (!opts.quiet)
+        log(`Keeping migrator ${migratorId}: a re-run needs it to finish ${unfinished} thread(s)`);
     } else {
       await acs.identity.deleteUser({ communicationUserId: migratorId }).catch(() => undefined);
       ledger.retireMigrator(migratorId);

@@ -58,19 +58,21 @@ export async function listMessageMetaWithType(
     listMessages: () => AsyncIterable<{
       id: string;
       type?: string;
+      sequenceId?: string;
       sender?: unknown;
       metadata?: Record<string, string> | null;
     }>;
   },
   threadId: string,
-): Promise<Array<AcsMessageMeta & { type: string }>> {
-  const out: Array<AcsMessageMeta & { type: string }> = [];
+): Promise<Array<AcsMessageMeta & { type: string; sequenceId?: string }>> {
+  const out: Array<AcsMessageMeta & { type: string; sequenceId?: string }> = [];
   for await (const m of tc.listMessages()) {
     out.push({
       threadId,
       messageId: m.id,
       senderAcsId: asCommunicationUserId(m.sender),
       metadata: m.metadata ?? null,
+      sequenceId: m.sequenceId,
       type: m.type ?? 'text',
     });
   }

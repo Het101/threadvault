@@ -4,6 +4,15 @@
   "description": "Mirror Azure Communication Services or Twilio Conversations chat into Postgres, so the chat provider is disposable.",
   "type": "module",
   "main": "dist/cli.js",
+  "exports": {
+    ".": "./dist/cli.js",
+    "./migrate": {
+      "types": "./dist/migrate.d.ts",
+      "import": "./dist/migrate.js"
+    },
+    "./package.json": "./package.json",
+    "./dist/*": "./dist/*"
+  },
   "bin": {
     "threadvault": "dist/cli.js"
   },

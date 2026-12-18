@@ -190,11 +190,12 @@ afterAll(() => {
 });
 
 describe('every command reaches its own success path', () => {
+  // The first test here starts the CLI cold; 12-27 s seen under parallel load.
   it('probe', async () => {
     const r = await run('probe');
     expect(r.code).toBe(0);
     expect(r.out).toContain(RESOURCE);
-  });
+  }, 60_000);
 
   /**
    * The regression this whole file exists for. rehearse shipped requiring two

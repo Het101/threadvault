@@ -20,6 +20,7 @@ export type Rec =
       acsId: string;
       displayName: string | null;
       ourUserId: string | null;
+      ensured?: true;
     }
   | {
       kind: 'message';

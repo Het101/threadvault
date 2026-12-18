@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { beforeAll, describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { authProblem, baseUrl, createTwilio, probeTwilio } from '../src/twilio/client.ts';
 import { extractTwilio, participantId } from '../src/twilio/extract.ts';
 import type { Rec } from '../src/mirror/types.ts';
@@ -295,6 +295,13 @@ describe('a Twilio walk produces the records the rest of the tool already reads'
 });
 
 describe('mirror backfill accepts Twilio as a source', () => {
+  // The first import of the backfill graph (ACS SDK, pg) is transformed cold and
+  // took over 20 s on a loaded machine, failing the first test on time alone.
+  // Pay it once here, outside any test's timeout; resetModules below still gives
+  // each test fresh module instances.
+  beforeAll(async () => {
+    await import('../src/mirror/backfill.ts');
+  }, 120_000);
   beforeEach(() => {
     vi.resetModules();
   });

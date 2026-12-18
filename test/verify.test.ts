@@ -19,7 +19,7 @@ type TargetThread = {
 
 /** Every identity chatFor() was asked for, so minting can be asserted against. */
 const askedAs: string[] = [];
-const createUser = vi.fn().mockResolvedValue({ communicationUserId: "8:acs:verifier" });
+const createUser = vi.fn().mockResolvedValue({ communicationUserId: '8:acs:verifier' });
 const target: Record<string, TargetThread> = {};
 
 vi.mock('../src/acs/client.ts', () => ({
@@ -34,27 +34,27 @@ vi.mock('../src/acs/client.ts', () => ({
       const allowed = (t: TargetThread | undefined): boolean =>
         !!t && t.readable && (!t.readableBy || t.readableBy.includes(reader));
       return Promise.resolve({
-      getChatThreadClient: (threadId: string) => ({
-        listParticipants: async function* () {
-          const t = target[threadId];
-          if (!allowed(t)) throw new Error('Forbidden');
-          for (const p of t!.participants) yield { id: { communicationUserId: p } };
-        },
-        listMessages: async function* () {
-          const t = target[threadId];
-          if (!allowed(t)) throw new Error('Forbidden');
-          for (const [i, m] of t!.messages.entries()) {
-            yield {
-              id: `${threadId}-m${i}`,
-              type: m.type,
-              // A body exists on the wire; verify must never retain it.
-              content: { message: 'lorem ipsum' },
-              sender: { communicationUserId: '8:acs:someone' },
-              metadata: m.metadata,
-            };
-          }
-        },
-      }),
+        getChatThreadClient: (threadId: string) => ({
+          listParticipants: async function* () {
+            const t = target[threadId];
+            if (!allowed(t)) throw new Error('Forbidden');
+            for (const p of t!.participants) yield { id: { communicationUserId: p } };
+          },
+          listMessages: async function* () {
+            const t = target[threadId];
+            if (!allowed(t)) throw new Error('Forbidden');
+            for (const [i, m] of t!.messages.entries()) {
+              yield {
+                id: `${threadId}-m${i}`,
+                type: m.type,
+                // A body exists on the wire; verify must never retain it.
+                content: { message: 'lorem ipsum' },
+                sender: { communicationUserId: '8:acs:someone' },
+                metadata: m.metadata,
+              };
+            }
+          },
+        }),
       });
     }),
   })),
@@ -66,7 +66,11 @@ async function* recs(items: Rec[]): AsyncIterable<Rec> {
   for (const item of items) yield item;
 }
 
-const goodMeta = { originalSenderUserId: 'u-1', originalCreatedOn: '2022-01-01T00:00:00.000Z' };
+const goodMeta = {
+  replayed: 'true',
+  originalSenderUserId: 'u-1',
+  originalCreatedOn: '2022-01-01T00:00:00.000Z',
+};
 
 function source(threadId: string, participants: number, messages: number): Rec[] {
   const out: Rec[] = [
@@ -138,7 +142,7 @@ describe('migrateVerify', () => {
   it('passes a replay that matches the source', async () => {
     target['tgt-1'] = {
       readable: true,
-      participants: ['8:acs:a', '8:acs:b'],
+      participants: ['8:acs:new_p0', '8:acs:new_p1'],
       messages: [
         { type: 'text', metadata: goodMeta },
         { type: 'text', metadata: goodMeta },
@@ -157,7 +161,7 @@ describe('migrateVerify', () => {
   it('ignores the control messages ACS emits for itself', async () => {
     target['tgt-1'] = {
       readable: true,
-      participants: ['8:acs:a'],
+      participants: ['8:acs:new_p0'],
       messages: [
         { type: 'participantAdded', metadata: null },
         { type: 'topicUpdated', metadata: null },
@@ -173,7 +177,7 @@ describe('migrateVerify', () => {
   it('catches messages that did not arrive', async () => {
     target['tgt-1'] = {
       readable: true,
-      participants: ['8:acs:a'],
+      participants: ['8:acs:new_p0'],
       messages: [{ type: 'text', metadata: goodMeta }],
     };
     const ledger = withIdentities(ReplayLedger.ephemeral());
@@ -192,7 +196,7 @@ describe('migrateVerify', () => {
   it('reports a thread the ledger never finished', async () => {
     target['tgt-1'] = {
       readable: true,
-      participants: ['8:acs:a'],
+      participants: ['8:acs:new_p0'],
       messages: [{ type: 'text', metadata: goodMeta }],
     };
     const ledger = withIdentities(ReplayLedger.ephemeral());
@@ -205,9 +209,9 @@ describe('migrateVerify', () => {
   it('catches replayed messages whose author is unrecoverable', async () => {
     target['tgt-1'] = {
       readable: true,
-      participants: ['8:acs:a'],
+      participants: ['8:acs:new_p0'],
       messages: [
-        { type: 'text', metadata: { originalCreatedOn: '2022-01-01T00:00:00.000Z' } },
+        { type: 'text', metadata: { replayed: 'true', originalCreatedOn: '2022-01-01T00:00:00.000Z' } },
         { type: 'text', metadata: goodMeta },
       ],
     };
@@ -221,8 +225,8 @@ describe('migrateVerify', () => {
   it('catches replayed messages that will show the replay date', async () => {
     target['tgt-1'] = {
       readable: true,
-      participants: ['8:acs:a'],
-      messages: [{ type: 'text', metadata: { originalSenderUserId: 'u-1' } }],
+      participants: ['8:acs:new_p0'],
+      messages: [{ type: 'text', metadata: { replayed: 'true', originalSenderUserId: 'u-1' } }],
     };
     const ledger = withIdentities(ReplayLedger.ephemeral());
     ledger.recordThread('19:t', { target: 'tgt-1', messages: 1, done: true });
@@ -242,8 +246,8 @@ describe('migrateVerify', () => {
   it('never carries a message body into the report', async () => {
     target['tgt-1'] = {
       readable: true,
-      participants: ['8:acs:a'],
-      messages: [{ type: 'text', metadata: null }],
+      participants: ['8:acs:new_p0'],
+      messages: [{ type: 'text', metadata: { replayed: 'true' } }],
     };
     const ledger = withIdentities(ReplayLedger.ephemeral());
     ledger.recordThread('19:t', { target: 'tgt-1', messages: 1, done: true });
@@ -369,4 +373,74 @@ describe('verify reads each thread as somebody who is in it', () => {
     await run(source('19:t1@thread.v2', 1, 0), ledger);
     expect(createUser).not.toHaveBeenCalled();
   });
+});
+
+it('counts native posts separately, folds duplicate participants and samples order', async () => {
+  const ledger = ReplayLedger.ephemeral();
+  ledger.recordMigrator('retired');
+  ledger.retireMigrator('retired');
+  for (const key of ['u-0', 'u-1']) ledger.recordIdentity(key, 'shared');
+  ledger.recordThread('x', { target: 'y', messages: 2, done: true });
+  target.y = {
+    readable: true,
+    participants: ['shared', 'retired'],
+    messages: [
+      { type: 'text', metadata: null },
+      {
+        type: 'text',
+        metadata: { replayed: 'true', originalMessageId: 'm1', originalCreatedOn: '2025-01-01' },
+      },
+      {
+        type: 'text',
+        metadata: {
+          ...goodMeta,
+          replayed: 'true',
+          originalMessageId: 'm0',
+          originalCreatedOn: '2026-01-01',
+        },
+      },
+    ],
+  };
+  const rows = source('x', 2, 2);
+  const last = rows.at(-1)!;
+  if (last.kind === 'message') last.ourSenderUserId = null;
+  const result = await migrateVerify({
+    ledger,
+    connectionString: 'mock',
+    threadIds: ['x'],
+    orderSample: 1,
+    sourceStream: recs([...rows, ...source('excluded', 0, 0)]),
+  });
+  expect(result).toMatchObject({ threadsChecked: 1, targetNative: 1, orderChecked: 1 });
+  expect(result.findings.map((f) => f.issue)).toEqual(['out-of-order']);
+});
+
+it('recognizes a sender mapping added after a recorded system send', async () => {
+  const ledger = withIdentities(ReplayLedger.ephemeral());
+  ledger.recordThread('x', { target: 'y', messages: 1, done: true }, ['m0'], undefined, ['m0']);
+  target.y = {
+    readable: true,
+    participants: ['8:acs:new_p0'],
+    messages: [
+      {
+        type: 'text',
+        metadata: { replayed: 'true', originalMessageId: 'm0', originalCreatedOn: '2025-01-01' },
+      },
+    ],
+  };
+  expect((await run(source('x', 1, 1), ledger)).findings[0]?.issue).toBe('sender-mapped-after-replay');
+});
+
+it('detects a replaced participant even when counts match', async () => {
+  const ledger = withIdentities(ReplayLedger.ephemeral());
+  ledger.recordThread('x', { target: 'y', messages: 0, done: true });
+  target.y = { readable: true, participants: ['wrong'], messages: [] };
+  expect((await run(source('x', 1, 0), ledger)).counts['participant-count']).toBe(1);
+});
+
+it('does not flag members added on the target after cutover', async () => {
+  const ledger = withIdentities(ReplayLedger.ephemeral());
+  ledger.recordThread('x', { target: 'y', messages: 0, done: true });
+  target.y = { readable: true, participants: ['8:acs:new_p0', 'staff-added-later'], messages: [] };
+  expect((await run(source('x', 1, 0), ledger)).counts['participant-count']).toBe(0);
 });

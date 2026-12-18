@@ -1,5 +1,6 @@
 import { createWriteStream } from 'node:fs';
-import { once } from 'node:events';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import type { Rec } from './types.ts';
 
 /**
@@ -10,17 +11,11 @@ import type { Rec } from './types.ts';
  * dump replays every message twice. One stream, not one appendFile per record —
  * an open/close syscall pair per message does not survive a real estate.
  */
-export async function sinkJsonl(
-  stream: AsyncIterable<Rec>,
-  path: string,
-): Promise<void> {
-  const out = createWriteStream(path, { encoding: 'utf8', flags: 'w' });
-  try {
-    for await (const rec of stream) {
-      if (!out.write(JSON.stringify(rec) + '\n')) await once(out, 'drain');
-    }
-  } finally {
-    out.end();
-    await once(out, 'close');
+export async function sinkJsonl(stream: AsyncIterable<Rec>, path: string): Promise<void> {
+  const out = createWriteStream(path, { flags: 'w', mode: 0o600 });
+  async function* lines() {
+    for await (const rec of stream) yield JSON.stringify(rec) + '\n';
   }
+  if (path.endsWith('.gz')) await pipeline(lines(), createGzip(), out);
+  else await pipeline(lines(), out);
 }

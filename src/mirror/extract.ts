@@ -10,6 +10,10 @@ export type ExtractOpts = {
   readerAcsId: string;
   /** If provided, extract only these threads instead of calling listChatThreads. */
   threadIds?: string[];
+  changedSince?: string;
+  margin?: number;
+  alsoThreadIds?: string[];
+  selection?: { listed: number; kept: number };
   /** Threads walked at once. Messages inside a thread always stay serial. */
   concurrency?: number;
   /**
@@ -31,17 +35,35 @@ function toIso(value: Date | string | undefined | null): string | null {
 }
 
 /** Yields raw communication records as extracted from ACS. */
-export async function* extractAcs(
-  opts: ExtractOpts,
-): AsyncGenerator<Rec, void, undefined> {
+export async function* extractAcs(opts: ExtractOpts): AsyncGenerator<Rec, void, undefined> {
   const acs = createAcs(opts.connectionString);
   const primaryChat = await acs.chatFor(opts.readerAcsId);
 
-  const threads = new Set(opts.threadIds || []);
+  // An empty list means every thread, as before 0.14.
+  const explicit = opts.threadIds?.length ? opts.threadIds : undefined;
+  const threads = new Set(explicit);
+  const margin = opts.margin ?? 3600;
+  const since = opts.changedSince === undefined ? undefined : Date.parse(opts.changedSince);
+  if (
+    since !== undefined &&
+    (!Number.isFinite(since) || !/^\d{4}-\d\d-\d\dT.*(Z|[+-]\d\d:\d\d)$/i.test(opts.changedSince!))
+  ) {
+    throw new Error('--changed-since requires an ISO timestamp with timezone');
+  }
+  if (!Number.isFinite(margin) || margin < 0) throw new Error('--margin must be non-negative seconds');
+  if (explicit && since !== undefined)
+    throw new Error('Use --also-thread-ids with --changed-since');
+  let listed = 0;
 
-  if (!opts.threadIds || opts.threadIds.length === 0) {
+  if (!explicit) {
     try {
       for await (const t of primaryChat.listChatThreads()) {
+        listed++;
+        if (
+          since !== undefined &&
+          !(Number(t.lastMessageReceivedOn?.getTime()) >= since - margin * 1000)
+        )
+          continue;
         if (t.id) threads.add(t.id);
       }
     } catch (e) {
@@ -56,6 +78,10 @@ export async function* extractAcs(
       );
     }
   }
+
+  for (const id of opts.alsoThreadIds ?? []) threads.add(id);
+  if (opts.selection) Object.assign(opts.selection, { listed, kept: threads.size });
+  if (!opts.selection) log(`Listed ${listed}, kept ${threads.size} threads`);
 
   /**
    * Everything for one thread, in replay order. Returned as a group so that
@@ -151,7 +177,7 @@ export async function* extractAcs(
   }
   if (failed) {
     logError(`${failed} of ${ids.length} thread(s) could not be extracted`);
-  } else if (concurrency > 1) {
+  } else if (concurrency > 1 && !opts.selection) {
     log(`Extracted ${ids.length} thread(s) at concurrency ${concurrency}`);
   }
 }

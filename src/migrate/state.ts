@@ -1,3 +1,4 @@
+import { gunzipSync } from 'node:zlib';
 import { closeSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { logError } from '../log.ts';
 
@@ -14,7 +15,16 @@ export type ThreadProgress = {
 
 type Entry =
   | { t: 'identity'; old: string; new: string }
-  | { t: 'thread'; legacy: string; target: string; messages: number; done: boolean }
+  | {
+      t: 'thread';
+      legacy: string;
+      target: string;
+      messages: number;
+      done: boolean;
+      sent?: string[];
+      actor?: string;
+      unmapped?: string[];
+    }
   | { t: 'migrator'; id: string; retired?: boolean };
 
 /**
@@ -36,6 +46,12 @@ type Entry =
  * would cost more than re-replaying the handful a machine crash could lose.
  */
 export class ReplayLedger {
+  private compressed = false;
+  private needsSeparator = false;
+  readonly unmapped = new Map<string, Set<string>>();
+  readonly sent = new Map<string, Set<string>>();
+  readonly actors = new Map<string, string>();
+  readonly migrators = new Set<string>();
   readonly identities = new Map<string, string>();
   readonly threads = new Map<string, ThreadProgress>();
   /**
@@ -51,26 +67,45 @@ export class ReplayLedger {
     return new ReplayLedger();
   }
 
-  static open(path: string): ReplayLedger {
+  static read(path: string, strict = false): ReplayLedger {
+    const ledger = new ReplayLedger();
+    ledger.load(path, true, strict);
+    return ledger;
+  }
+
+  static snapshot(path: string) {
+    const ledger = new ReplayLedger();
+    ledger.load(path);
+    return ledger;
+  }
+
+  static open(path: string, required = false): ReplayLedger {
+    // A torn final gzip member makes the whole file unreadable, and a later
+    // append after it cannot be decoded either. A plain ledger loses one line.
+    if (path.endsWith('.gz'))
+      throw new Error('Use a plain .jsonl path for a writable ledger; compressed state can only be read');
     const ledger = new ReplayLedger();
     // Read and handle absence, rather than asking whether the file exists and
     // then reading it. Between those two calls the file can be created,
     // removed or replaced, and the answer to the first is already stale by the
     // time the second runs.
-    ledger.load(path);
-    ledger.fd = openSync(path, 'a');
+    ledger.load(path, required);
+    ledger.fd = openSync(path, 'a', 0o600);
     return ledger;
   }
 
-  private load(path: string): void {
+  private load(path: string, required = false, strict = false): void {
     let text: string;
     try {
-      text = readFileSync(path, 'utf8');
+      this.compressed = path.endsWith('.gz');
+      const bytes = readFileSync(path);
+      text = (this.compressed && bytes.length ? gunzipSync(bytes) : bytes).toString('utf8');
     } catch (e) {
       // No ledger yet: this is the first run against this path.
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+      if (!required && (e as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw e;
     }
+    this.needsSeparator = !!text && !text.endsWith('\n');
     const lines = text.split('\n');
     let skipped = 0;
     for (const [i, line] of lines.entries()) {
@@ -86,38 +121,76 @@ export class ReplayLedger {
         continue;
       }
       if (entry?.t === 'identity' && entry.old && entry.new) {
-        this.identities.set(entry.old, entry.new);
+        this.recordIdentity(entry.old, entry.new);
       } else if (entry?.t === 'thread' && entry.legacy && entry.target) {
-        this.threads.set(entry.legacy, {
-          target: entry.target,
-          messages: Number(entry.messages) || 0,
-          done: !!entry.done,
-        });
+        this.recordThread(
+          entry.legacy,
+          {
+            target: entry.target,
+            messages: Number(entry.messages) || 0,
+            done: !!entry.done,
+          },
+          entry.sent,
+          entry.actor,
+          entry.unmapped,
+        );
       } else if (entry?.t === 'migrator' && entry.id) {
-        this.migrator = entry.retired ? null : entry.id;
+        this.migrators.add(entry.id);
+        // Merged ledgers interleave migrators: retiring one must not clear another.
+        if (!entry.retired) this.migrator = entry.id;
+        else if (this.migrator === entry.id) this.migrator = null;
       } else {
         skipped++;
       }
     }
+    if (strict && skipped) throw new Error('Malformed ledger entries');
     if (skipped) logError(`${path}: ${skipped} ledger line(s) ignored`);
   }
 
   private append(entry: Entry): void {
     if (this.fd === null) return;
-    writeSync(this.fd, JSON.stringify(entry) + '\n');
+    const line = (this.needsSeparator ? '\n' : '') + JSON.stringify(entry) + '\n';
+    this.needsSeparator = false;
+    const bytes = Buffer.from(line);
+    for (let pos = 0; pos < bytes.length; ) pos += writeSync(this.fd, bytes, pos, bytes.length - pos);
   }
 
   recordIdentity(oldAcsId: string, newAcsId: string): void {
+    if (this.identities.has(oldAcsId) && this.identities.get(oldAcsId) !== newAcsId)
+      throw new Error('Conflicting identity targets');
     this.identities.set(oldAcsId, newAcsId);
     this.append({ t: 'identity', old: oldAcsId, new: newAcsId });
   }
 
-  recordThread(legacyThreadId: string, progress: ThreadProgress): void {
+  recordThread(
+    legacyThreadId: string,
+    progress: ThreadProgress,
+    sent?: string[],
+    actor?: string,
+    unmapped?: string[],
+  ): void {
+    const previous = this.threads.get(legacyThreadId);
+    if (previous && previous.target !== progress.target) throw new Error('Conflicting thread targets');
+    if (unmapped) {
+      const missing = this.unmapped.get(legacyThreadId) ?? new Set<string>();
+      for (const id of unmapped) missing.add(id);
+      this.unmapped.set(legacyThreadId, missing);
+    }
+    if (actor) {
+      this.actors.set(legacyThreadId, actor);
+      this.migrators.add(actor);
+    }
+    if (sent) {
+      const ids = this.sent.get(legacyThreadId) ?? new Set<string>();
+      for (const id of sent) ids.add(id);
+      this.sent.set(legacyThreadId, ids);
+    }
     this.threads.set(legacyThreadId, progress);
-    this.append({ t: 'thread', legacy: legacyThreadId, ...progress });
+    this.append({ t: 'thread', legacy: legacyThreadId, ...progress, sent, actor, unmapped });
   }
 
   recordMigrator(id: string): void {
+    this.migrators.add(id);
     this.migrator = id;
     this.append({ t: 'migrator', id });
   }
@@ -133,7 +206,7 @@ export class ReplayLedger {
     return n;
   }
 
-  /** Threads fully replayed already. Resuming must not touch these at all. */
+  /** Finished as of the last pass. Incremental replay may reopen it. */
   isDone(legacyThreadId: string): boolean {
     return this.threads.get(legacyThreadId)?.done === true;
   }
