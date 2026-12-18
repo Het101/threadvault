@@ -8,6 +8,10 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
+Minor: repeatable incremental migration passes, host remap, parallel replay workers and sender re-attribution. Two behaviour changes: `migrate verify` now flags only missing participants, and a ledger that is written to must be a plain `.jsonl` file.
+
 ### Added
 
 - `migrate reattribute` previews missing sender UUIDs and updates replay metadata with `--commit`.
@@ -943,6 +947,7 @@ happens when you hold it wrong.
 Initial release: `probe`, `doctor`, `mirror backfill`, `migrate extract`,
 `migrate rehearse`, `migrate apply`.
 
+[0.14.0]: https://github.com/Het101/threadvault/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/Het101/threadvault/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/Het101/threadvault/compare/v0.12.4...v0.13.0
 [0.12.4]: https://github.com/Het101/threadvault/compare/v0.12.3...v0.12.4
