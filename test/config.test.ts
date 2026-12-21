@@ -61,3 +61,43 @@ describe('loadConfig error handling', () => {
     expect(() => loadConfig(d)).toThrow();
   });
 });
+
+describe('loadConfig attachments', () => {
+  const write = (body: string) => {
+    const path = join(mkdtempSync(join(tmpdir(), 'tv-att-')), 'threadvault.yml');
+    writeFileSync(path, body);
+    return path;
+  };
+
+  it('loads where attachments move from and to, and which fields hold them', () => {
+    const cfg = loadConfig(
+      write(`
+attachments:
+  sourcePrefix: https://oldacct.blob.core.windows.net/files/
+  targetPrefix: moved/
+  field: blob
+  typeField: contentType
+  sizeField: bytes
+`),
+    );
+    expect(cfg.attachments).toEqual({
+      sourcePrefix: 'https://oldacct.blob.core.windows.net/files/',
+      targetPrefix: 'moved/',
+      field: 'blob',
+      typeField: 'contentType',
+      sizeField: 'bytes',
+    });
+  });
+
+  it('refuses a source that is not an https container URL ending in a slash', () => {
+    for (const bad of ['http://oldacct.blob.core.windows.net/files/', 'https://oldacct.blob.core.windows.net/files', 'files/'])
+      expect(() => loadConfig(write(`attachments:\n  sourcePrefix: ${bad}\n  targetPrefix: moved/\n`))).toThrow(/sourcePrefix/);
+  });
+
+  it('refuses a target path that could climb out of its folder', () => {
+    for (const bad of ['/moved/', '../moved/', 'a/../../b/'])
+      expect(() =>
+        loadConfig(write(`attachments:\n  sourcePrefix: https://oldacct.blob.core.windows.net/files/\n  targetPrefix: ${bad}\n`)),
+      ).toThrow(/targetPrefix/);
+  });
+});

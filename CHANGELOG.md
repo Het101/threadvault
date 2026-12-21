@@ -8,6 +8,21 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+### Added
+
+- `migrate attachments` lists the files that attachment messages link to in
+  another storage account, as a manifest and a file list for azcopy. `--check`
+  reads each file's real type and size, confirms each copy, and stops at the
+  first refused SAS.
+- `migrate remap --attachments` points attachment links at their copies before replay.
+- `migrate relink` points already-replayed attachment messages at their copies.
+  It edits as each message's sender, adds a missing type and size without
+  overwriting either, and reads every edit back. Dry run unless `--commit`.
+- `migrate relink-previews` rewrites the host app's stored copies of those
+  messages, such as last-message previews, in one transaction that writes
+  nothing if a row changes underneath.
+- An `attachments:` section in `threadvault.yml`, and library exports for the above.
+
 ## [0.14.0] - 2026-12-18
 
 Minor: repeatable incremental migration passes, host remap, parallel replay workers and sender re-attribution. Two behaviour changes: `migrate verify` now flags only missing participants, and a ledger that is written to must be a plain `.jsonl` file.

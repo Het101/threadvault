@@ -1,3 +1,4 @@
+import type { AttachmentSettings } from './migrate/attachments.ts';
 import type { Rules } from './migrate/prepare.ts';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -19,6 +20,7 @@ export type HostMapping = {
 export type ThreadvaultConfig = {
   host?: HostMapping;
   remap?: Rules;
+  attachments?: AttachmentSettings;
 };
 
 const HOST_KEYS: (keyof HostMapping)[] = [
@@ -33,6 +35,35 @@ const HOST_KEYS: (keyof HostMapping)[] = [
   'participantsThreadColumn',
   'participantsUserColumn',
 ];
+
+/**
+ * Where attachment links move from and to. The source is one container's URL,
+ * so a blob name read from a link is the name `migrate attachments --check`
+ * asks that container for. The target is a folder inside the host's container.
+ */
+function asAttachments(raw: unknown): AttachmentSettings | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Expected attachments mapping');
+  const a = raw as Record<string, unknown>;
+  const { sourcePrefix, targetPrefix } = a;
+  if (typeof sourcePrefix !== 'string' || !/^https:\/\/[^/\s]+\/[^/\s]+\/$/.test(sourcePrefix))
+    throw new Error('attachments.sourcePrefix must be a container URL: https://<account>.blob.core.windows.net/<container>/');
+  if (
+    typeof targetPrefix !== 'string' ||
+    targetPrefix.startsWith('/') ||
+    (targetPrefix !== '' && !targetPrefix.endsWith('/')) ||
+    targetPrefix.split('/').includes('..')
+  )
+    throw new Error('attachments.targetPrefix must be a folder inside the container, such as moved/');
+  const out: AttachmentSettings = { sourcePrefix, targetPrefix };
+  for (const k of ['field', 'typeField', 'sizeField'] as const) {
+    const v = a[k];
+    if (v === undefined) continue;
+    if (typeof v !== 'string' || !v.trim()) throw new Error(`attachments.${k} must be a non-empty string`);
+    out[k] = v;
+  }
+  return out;
+}
 
 function asMapping(raw: unknown): HostMapping | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -93,7 +124,8 @@ export function loadConfig(configPath?: string): ThreadvaultConfig {
         if (!ok) throw new Error('Invalid remap setting');
       }
     }
-    return { host: asMapping(host), remap };
+    const attachments = asAttachments((raw as { attachments?: unknown }).attachments);
+    return { host: asMapping(host), remap, ...(attachments ? { attachments } : {}) };
   }
 
   if (configPath) throw new Error(`config not found: ${configPath}`);
