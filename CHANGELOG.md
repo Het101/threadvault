@@ -8,6 +8,10 @@ changes may land in a minor release; they are always called out below.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-21
+
+Minor: move attachment files along with the chat history. `migrate attachments` lists and checks the files, `migrate remap --attachments` fixes the links before replay, and `migrate relink` and `migrate relink-previews` fix them afterwards. No behaviour changes to existing commands.
+
 ### Added
 
 - `migrate attachments` lists the files that attachment messages link to in
@@ -962,6 +966,7 @@ happens when you hold it wrong.
 Initial release: `probe`, `doctor`, `mirror backfill`, `migrate extract`,
 `migrate rehearse`, `migrate apply`.
 
+[0.15.0]: https://github.com/Het101/threadvault/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Het101/threadvault/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/Het101/threadvault/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/Het101/threadvault/compare/v0.12.4...v0.13.0
