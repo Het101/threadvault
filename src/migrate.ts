@@ -8,3 +8,16 @@ export { indexMessages, compare } from './migrate/incremental.ts';
 export { prepare } from './migrate/prepare.ts';
 export type { Rec } from './mirror/types.ts';
 export { migrateReattribute } from './migrate/reattribute.ts';
+export {
+  checkFiles,
+  filesToCopy,
+  findAttachments,
+  linksFrom,
+  parseManifest,
+  relinkContent,
+  relinkRecords,
+  toCsv,
+  type AttachmentSettings,
+  type ManifestRow,
+} from './migrate/attachments.ts';
+export { migrateRelink, relinkPreviews } from './migrate/relink.ts';

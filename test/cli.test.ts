@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterAll } from 'vitest';
-import { mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import type * as LogModule from '../src/log.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -397,6 +397,72 @@ describe('doctor produces a full report', () => {
     expect(report.advice.map((a) => a.kind)).toContain('acs-thread-not-in-db');
     expect(report.advice[0]?.action.length).toBeGreaterThan(40);
     expect(report.scope.acsThreads).toBe(1);
+  });
+});
+
+describe('attachments, end to end on disk', () => {
+  const adir = mkdtempSync(join(tmpdir(), 'tv-att-cli-'));
+  const adump = join(adir, 'dump.jsonl');
+  const cfg = join(adir, 'threadvault.yml');
+  const manifest = join(adir, 'attachments.csv');
+  const files = join(adir, 'files.txt');
+  const link = JSON.stringify({ displayFileName: 'lorem.pdf', azureFileName: 'https://oldacct.blob.core.windows.net/files/lorem%20ipsum.pdf' });
+  writeFileSync(
+    adump,
+    [
+      { kind: 'thread', ourThreadId: null, legacyThreadId: '19:a@thread.v2', topic: 'lorem', createdOn: null, createdByAcsId: null, deletedOn: null, readerAcsId: SYS },
+      { kind: 'message', legacyThreadId: '19:a@thread.v2', messageId: 'm-1', type: 'text', sequenceId: '1', content: link, senderAcsId: SYS, senderDisplayName: null, ourSenderUserId: null, createdOn: '2022-01-01T12:00:00.000Z', editedOn: null, deletedOn: null, metadata: null },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n') + '\n',
+  );
+  writeFileSync(cfg, 'remap: {}\nattachments:\n  sourcePrefix: https://oldacct.blob.core.windows.net/files/\n  targetPrefix: moved/\n');
+
+  it('migrate attachments writes the manifest and the list of files to copy', async () => {
+    const r = await run('migrate', 'attachments', '--from-jsonl', adump, '--out', manifest, '--files', files, '--config', cfg);
+    expect(r.err).toBe('');
+    expect(r.code).toBe(0);
+    expect(readFileSync(files, 'utf8')).toBe('lorem ipsum.pdf\n');
+    expect(readFileSync(manifest, 'utf8')).toContain('moved/lorem ipsum.pdf');
+    expect(r.out).toContain('"ok":1');
+  });
+
+  it('migrate remap --attachments hands the replay working links', async () => {
+    const out = join(adir, 'remapped.jsonl');
+    const r = await run('migrate', 'remap', '--from-jsonl', adump, '--out', out, '--state', join(adir, 'remap-ledger.jsonl'), '--config', cfg, '--attachments', manifest, '--commit');
+    expect(r.err).toBe('');
+    expect(readFileSync(out, 'utf8')).toContain('moved/lorem ipsum.pdf');
+    expect(r.out).toMatch(/relinked 1/i);
+  });
+
+  it('migrate relink counts what it would change, without writing', async () => {
+    const { ReplayLedger } = await import('../src/migrate/state.ts');
+    const state = join(adir, 'ledger.jsonl');
+    const l = ReplayLedger.open(state);
+    l.recordThread('19:a@thread.v2', { target: '19:r@thread.v2', done: true, messages: 1 }, ['m-1']);
+    l.close();
+    const r = await run('migrate', 'relink', '--attachments', manifest, '--state', state, '--reader-acs-id', SYS, '--config', cfg);
+    expect(r.err).toBe('');
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('"threads":1');
+  });
+
+  it('migrate relink-previews counts the previews it would change, without writing', async () => {
+    const pg = await import('../src/db/pg.ts');
+    const statements: string[] = [];
+    vi.mocked(pg.connect).mockResolvedValue({
+      query: (sql: string) => {
+        statements.push(sql.split(' ')[0]!);
+        return Promise.resolve(sql.startsWith('SELECT') ? { rows: [{ v: link, n: 2 }], rowCount: 1 } : { rows: [], rowCount: 0 });
+      },
+      end: () => Promise.resolve(),
+    } as never);
+    process.env.DATABASE_URL = 'postgres://mock/db';
+    const r = await run('migrate', 'relink-previews', '--attachments', manifest, '--preview', 'ChatThread.lastMessage', '--config', cfg);
+    expect(r.err).toBe('');
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('"rows":2');
+    expect(statements).not.toContain('UPDATE');
   });
 });
 

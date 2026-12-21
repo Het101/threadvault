@@ -619,6 +619,7 @@ migrate
   .option('--config <path>')
   .option('--seed-from-db', 'read existing target identities from remap.seedQuery')
   .option('--commit', 'create output and append seeds')
+  .option('--attachments <file>', 'manifest from migrate attachments: point attachment links at their moved files before replay')
   .option('--json', 'print summary as JSON')
   .action(
     async (opts: {
@@ -628,13 +629,15 @@ migrate
       config?: string;
       seedFromDb?: boolean;
       commit?: boolean;
+      attachments?: string;
       json?: boolean;
     }) => {
       let db: PgClient | undefined;
       let ledger: ReplayLedgerType | undefined;
       try {
         const { loadConfig, requireEnv } = await lazy.config();
-        const config = loadConfig(opts.config).remap;
+        const settings = loadConfig(opts.config);
+        const config = settings.remap;
         if (!config) throw new Error('Expected remap settings in threadvault.yml');
         const { prepare } = await import('./migrate/prepare.ts');
         const { ReplayLedger } = await lazy.state();
@@ -664,8 +667,15 @@ migrate
           },
         });
         const stats = { threads: 0, participants: 0, messages: 0, seeds: 0, committed: !!opts.commit };
+        const relinked = { relinked: 0 };
+        let rows: AsyncIterable<Rec> = input;
+        if (opts.attachments) {
+          const a = await import('./migrate/attachments.ts');
+          const links = a.linksFrom(a.parseManifest(readFileSync(opts.attachments, 'utf8')));
+          rows = a.relinkRecords(input, links, relinked, a.fieldsFrom(settings.attachments));
+        }
         async function* counted() {
-          for await (const row of input) {
+          for await (const row of rows) {
             if (row.kind === 'thread') stats.threads++;
             else if (row.kind === 'participant') stats.participants++;
             else stats.messages++;
@@ -695,8 +705,11 @@ migrate
           for await (const row of counted()) void row;
         }
         stats.seeds = staged.identities.size - existingSeeds;
-        if (opts.json) logJson(stats);
-        else log('Remap summary', stats);
+        if (opts.json) logJson(opts.attachments ? { ...stats, ...relinked } : stats);
+        else {
+          log('Remap summary', stats);
+          if (opts.attachments) log(`Relinked ${relinked.relinked} attachment message(s)`);
+        }
       } catch (e) {
         logError(e instanceof Error ? e.message : 'Remap failed');
         process.exitCode = 2;
@@ -1023,6 +1036,117 @@ migrate
     } catch {
       logError('Cannot reattribute. Check the target resource, ledger, source IDs, timestamps and sender UUIDs.');
       process.exitCode = 2;
+    }
+  });
+
+migrate
+  .command('attachments')
+  .description('List the attachment files a dump links to in another storage account, to copy before relinking')
+  .requiredOption('--from-jsonl <path>', 'extract dump')
+  .requiredOption('--out <path>', 'manifest CSV to write (holds file names: treat as PHI)')
+  .option('--files <path>', 'also write each source blob name once per line, for azcopy --list-of-files')
+  .option('--config <path>', 'threadvault.yml with an attachments section')
+  .option('--check', 'HEAD each file at ATTACHMENTS_SOURCE_SAS_URL, and its copy at ATTACHMENTS_TARGET_SAS_URL when set')
+  .option('--json', 'print counts as JSON')
+  .action(async (opts: { fromJsonl: string; out: string; files?: string; config?: string; check?: boolean; json?: boolean }) => {
+    try {
+      const { loadConfig, requireEnv } = await lazy.config();
+      const settings = loadConfig(opts.config).attachments;
+      if (!settings) throw new Error('Expected an attachments section in threadvault.yml');
+      const a = await import('./migrate/attachments.ts');
+      const rows = [];
+      for await (const r of a.findAttachments((await lazy.sourceJsonl()).sourceJsonlFile(opts.fromJsonl), settings))
+        rows.push(r);
+      const check = opts.check
+        ? await a.checkFiles(rows, {
+            sourceSasUrl: requireEnv('ATTACHMENTS_SOURCE_SAS_URL'),
+            targetSasUrl: process.env.ATTACHMENTS_TARGET_SAS_URL?.trim() || undefined,
+          })
+        : undefined;
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(opts.out, a.toCsv(rows), { mode: 0o600 });
+      const names = a.filesToCopy(rows);
+      if (opts.files) writeFileSync(opts.files, names.map((n) => n + '\n').join(''), { mode: 0o600 });
+      const statuses: Record<string, number> = {};
+      for (const r of rows) statuses[r.status] = (statuses[r.status] ?? 0) + 1;
+      const report = { messages: rows.length, files: names.length, statuses, ...(check ? { check } : {}) };
+      if (opts.json) logJson(report);
+      else log('Attachments ' + JSON.stringify(report));
+      process.exit(rows.every((r) => r.status === 'ok') ? 0 : 1);
+    } catch (e) {
+      logError(e instanceof Error ? e.message : String(e));
+      process.exit(2);
+    }
+  });
+
+migrate
+  .command('relink')
+  .description('Point replayed attachment messages at their moved files, editing each as its sender. Dry-run unless --commit.')
+  .requiredOption('--attachments <path>', 'manifest from migrate attachments')
+  .requiredOption('--state <path>', 'replay ledger (read only)')
+  .option('--reader-acs-id <id>', 'read threads as this target member (default: the live migrator)')
+  .option('--thread-ids <path>', 'one source thread ID per line')
+  .option('--config <path>', 'threadvault.yml naming the attachment fields')
+  .option('--commit', 'edit messages and read each edit back')
+  .option('--json', 'print counts as JSON')
+  .action(async (opts: { attachments: string; state: string; readerAcsId?: string; threadIds?: string; config?: string; commit?: boolean; json?: boolean }) => {
+    try {
+      const connectionString = await acsConnectionString();
+      const targetResourceGuid = await acsExpectResource();
+      if (!connectionString || !targetResourceGuid) {
+        logError('Set ACS_CONNECTION_STRING and ACS_EXPECT_RESOURCE for the target.');
+        process.exit(2);
+      }
+      const { loadConfig } = await lazy.config();
+      const a = await import('./migrate/attachments.ts');
+      const { migrateRelink } = await import('./migrate/relink.ts');
+      const { ReplayLedger } = await lazy.state();
+      const report = await migrateRelink({
+        connectionString,
+        targetResourceGuid,
+        ledger: ReplayLedger.read(opts.state, true),
+        manifest: a.parseManifest(readFileSync(opts.attachments, 'utf8')),
+        fields: a.fieldsFrom(loadConfig(opts.config).attachments),
+        readerAcsId: opts.readerAcsId,
+        threadIds: threadList(opts.threadIds),
+        commit: opts.commit,
+      });
+      if (opts.json) logJson(report);
+      else log((opts.commit ? 'Relink ' : 'Dry run ') + JSON.stringify(report));
+      const { threadsUnavailable, notReplayed, notOurs, changed, failed } = report;
+      process.exit(threadsUnavailable + notReplayed + notOurs + changed + failed ? 1 : 0);
+    } catch (e) {
+      logError(e instanceof Error ? e.message : String(e));
+      process.exit(2);
+    }
+  });
+
+migrate
+  .command('relink-previews')
+  .description("Rewrite the host app's copies of attachment messages, such as last-message previews. One transaction; dry-run unless --commit.")
+  .requiredOption('--attachments <path>', 'manifest from migrate attachments')
+  .requiredOption('--preview <column...>', 'table.column or schema.table.column holding message content')
+  .option('--config <path>', 'threadvault.yml naming the attachment fields')
+  .option('--commit', 'write the changes (otherwise roll back)')
+  .option('--json', 'print counts as JSON')
+  .action(async (opts: { attachments: string; preview: string[]; config?: string; commit?: boolean; json?: boolean }) => {
+    let db: Pick<PgClient, 'query' | 'end'> | undefined;
+    try {
+      const { loadConfig, requireEnv } = await lazy.config();
+      const a = await import('./migrate/attachments.ts');
+      const { relinkPreviews } = await import('./migrate/relink.ts');
+      const manifest = a.parseManifest(readFileSync(opts.attachments, 'utf8'));
+      const fields = a.fieldsFrom(loadConfig(opts.config).attachments);
+      db = await (await lazy.pg()).connect(requireEnv('DATABASE_URL'), !opts.commit);
+      const report = await relinkPreviews({ db, columns: opts.preview, manifest, fields, commit: opts.commit });
+      if (opts.json) logJson(report);
+      else log((opts.commit ? 'Relinked previews ' : 'Dry run ') + JSON.stringify(report));
+      process.exit(0);
+    } catch (e) {
+      logError(e instanceof Error ? e.message : String(e));
+      process.exit(2);
+    } finally {
+      await db?.end().catch(() => undefined);
     }
   });
 

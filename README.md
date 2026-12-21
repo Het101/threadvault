@@ -110,13 +110,16 @@ That's it. ACS is now disposable.
 | `doctor` | Audits ACS + your database for the five failure modes below. | Not your data. Mints and deletes one throwaway identity\* |
 | `mirror backfill` | Copies threads, participants, and messages into Postgres. Reads ACS, or Twilio Conversations with `--from-twilio`. | Only with `--commit` |
 | `migrate extract` | Exports source chat history. | Writes a local dump and leaves ACS unchanged. |
-| `migrate remap` | Maps host IDs, folds aliases, ensures members and seeds existing identities. | Creates a local dump and appends seeds only with `--commit`. |
+| `migrate remap` | Maps host IDs, folds aliases, ensures members and seeds existing identities. With `--attachments`, points attachment links at their copies. | Creates a local dump and appends seeds only with `--commit`. |
 | `migrate plan` | Inspects a dump or compares a pass with the ledger. | Read-only. |
 | `migrate rehearse` | Exercises a synthetic thread on the target. | Writes immediately and cleans up the thread unless you specify `--keep`. |
 | `migrate apply` | Replays threads and resumes from a ledger. | Writes chat history only with `--commit`. Probes the target either way. |
 | `migrate verify` | Checks target membership, replay metadata, counts and optional message order. | Reads through existing members. |
 | `migrate reattribute` | Fills missing host sender UUIDs on replayed posts. | Updates ACS metadata only with `--commit`. |
 | `migrate writeback` | Updates host user and thread identifiers from the ledger. | Updates Postgres only with `--commit`. |
+| `migrate attachments` | Lists the attachment files a dump links to in another storage account, and checks their copies with `--check`. | Writes local files only. |
+| `migrate relink` | Points replayed attachment messages at their copied files. | Edits ACS messages only with `--commit`. |
+| `migrate relink-previews` | Rewrites the copies of those messages that your app stores, such as last-message previews. | Updates Postgres only with `--commit`. |
 
 \* To discover the resource GUID, `probe`, ACS-enabled `doctor` and `migrate apply` create and delete a temporary identity. This includes apply previews. Neither `doctor --no-acs` nor `migrate plan` contacts ACS.
 
@@ -418,6 +421,59 @@ Unix). Matching uses the original host, port, database and user before DNS.
 Set `PG_TLS_SERVERNAME` to the certificate DNS name for a private alias.
 This explicitly enables verified TLS.
 
+### Move attachment files
+
+A chat message can link to a file in the old app's storage account instead of carrying it. A replay copies the link, not the file, so those messages break when the old account is locked down or retired. Threadvault lists the files to copy, checks the copies and points the messages at them. It also updates the copies of those messages that your app stores.
+
+Message content is read as JSON with the link in one field: `azureFileName` by default, with `mimeType` and `fileSizeInBytes` next to it. Configure the move in `threadvault.yml`:
+
+```yaml
+attachments:
+  sourcePrefix: https://oldaccount.blob.core.windows.net/chat-files/  # old container root, with the trailing slash
+  targetPrefix: migrated/   # path of the copies inside the new container; '' for its root
+  # field: azureFileName    # optional: your own field names
+  # typeField: mimeType
+  # sizeField: fileSizeInBytes
+```
+
+1. List the files. Set `ATTACHMENTS_SOURCE_SAS_URL` to a SAS URL for the old container with read permission. `--check` reads each file's real type and size through it.
+
+   ```sh
+   threadvault migrate attachments --from-jsonl dump.jsonl.gz --out attachments.csv --files files.txt --check --json
+   ```
+
+   `attachments.csv` has one row per attachment message: source URL, blob name, target path, status, type and size. `files.txt` lists each blob name once. A row that cannot move says why: `empty`, `not a URL`, `outside source`, `bad encoding` or `missing at source`. Exit 1 means at least one row is not `ok`. Both files name your users' documents: protect them like the dump.
+
+2. Copy each name in `files.txt` from the old container to `<targetPrefix><name>` in the new container, keeping the name unchanged. `azcopy copy --list-of-files files.txt` reads this format.
+
+3. Check the copies. Also set `ATTACHMENTS_TARGET_SAS_URL` to a read SAS URL for the new container, and run step 1 again. A row stays `ok` only when its copy exists with the same size, and the same MD5 when both files have one. Other rows show `missing at target`, `size differs` or `md5 differs`. `files.txt` still lists them, so you can copy them again and recheck. A refused SAS stops the check at the first file.
+
+4. Point the messages at the copies. Only `ok` rows are used.
+   - **Before replay:** add `--attachments attachments.csv` to `migrate remap`. The replay then sends the new links, and nothing needs editing afterwards.
+   - **After replay:** `migrate relink` edits the replayed messages in place. Set `ACS_CONNECTION_STRING` and `ACS_EXPECT_RESOURCE` for the target. It reads each thread as the ledger's migrator, or as `--reader-acs-id`. `--commit` probes the resource and reads every edit back.
+
+     ```sh
+     threadvault migrate relink --attachments attachments.csv --state replay.jsonl --json
+     threadvault migrate relink --attachments attachments.csv --state replay.jsonl --commit --json
+     ```
+
+5. Update your app's copies. Apps often store each thread's latest message for a thread list or an inbox. Those copies change only when the app handles a new message event, so edits in ACS do not reach them. Set `DATABASE_URL`. `migrate relink-previews` rewrites every column you name in one transaction.
+
+   ```sh
+   threadvault migrate relink-previews --attachments attachments.csv \
+     --preview ChatThread.lastMessage --preview inbox.thread_views.last_message --json
+   # Review the counts, then repeat with --commit.
+   ```
+
+Rules that apply to every step:
+
+- Links are matched against the manifest exactly, ignoring any SAS query. Do not rewrite them with SQL `replace()`. A link can be %-encoded (`lorem%20ipsum.pdf`) while the blob is named `lorem ipsum.pdf`, and the manifest records both.
+- Only the link changes. A type and size are added when a message lacks them and are never overwritten. Server-side copies often arrive as `application/octet-stream`, so the manifest keeps the source's type, inferred from the extension when the source is just as vague.
+- `relink` edits only replayed text and HTML messages sent by an identity in the ledger, never a message someone sent from your app. Only a message's sender can edit it, so `relink` acts as each sender. A message sent as a migrator identity that has since been deleted cannot be relinked: relink before you retire it, or use remap before replay.
+- `relink` reads each message before and after its edit and never retries an edit blindly. A message that changes in between counts as `changed` and is left alone. Exit 1 means some thread or message could not be checked or edited, and the others still succeed. Rerunning is safe: finished messages count as `alreadyCorrect`.
+- ACS marks an edited message as edited (`editedOn`). Whether that shows depends on your app: check one thread before committing the rest.
+- `relink-previews` updates whole values. Each distinct value must update exactly as many rows as were read, or nothing is written. It works on text and jsonb columns. Name each column `table.column` or `schema.table.column` in its exact case, because identifiers are quoted. Values that already point at a copy count as `alreadyDone`.
+
 ### Library entry
 
 The ESM entry includes these runtime exports and TypeScript types.
@@ -426,7 +482,9 @@ The ESM entry includes these runtime exports and TypeScript types.
 import {
   migrateExtract, parseRec, migratePlan, migrateApply, migrateVerify,
   migrateReattribute, migrateWriteback, ReplayLedger, indexMessages, compare, prepare,
-  type ThreadProgress, type Rec,
+  findAttachments, checkFiles, filesToCopy, toCsv, parseManifest, linksFrom,
+  relinkContent, relinkRecords, migrateRelink, relinkPreviews,
+  type ThreadProgress, type Rec, type ManifestRow, type AttachmentSettings,
 } from 'threadvault/migrate';
 ```
 
@@ -576,6 +634,9 @@ quoting. Copy [`.env.example`](https://github.com/Het101/threadvault/blob/main/.
 | `migrate verify` | Target | — | Required with `--from-mirror` | Choose an input and supply `--state`. |
 | `migrate reattribute` | Target | Required | — | Supply `--from-jsonl` and `--state`. |
 | `migrate writeback` | — | Optional guard against a mismatched ledger | Required | Supply `--state` and a `host:` mapping. |
+| `migrate attachments` | — | — | — | `attachments:` configuration, `--from-jsonl` and `--out`. `--check` needs `ATTACHMENTS_SOURCE_SAS_URL`. |
+| `migrate relink` | Target | Required | — | Supply `--attachments` and `--state`. |
+| `migrate relink-previews` | — | — | Required | Supply `--attachments` and a `--preview` for each column. |
 
 A full plan over a JSONL file needs no credentials. An incremental file plan also reads the ledger locally.
 
@@ -597,6 +658,8 @@ A full plan over a JSONL file needs no credentials. An incremental file plan als
 | `PG_HOST_OVERRIDE` | — | `host=address` pairs, comma-separated, for pinned DNS. |
 | `PG_CONNECT_ATTEMPTS` | `5` | Connection retries, with backoff. |
 | `PG_STATEMENT_TIMEOUT_MS` | `120000` | Per-statement limit on every Postgres connection. `0` turns it off. |
+| `ATTACHMENTS_SOURCE_SAS_URL` | — | SAS URL for the old storage container, with read permission. `migrate attachments --check` reads each file through it. |
+| `ATTACHMENTS_TARGET_SAS_URL` | — | SAS URL for the new container, with read permission. When set, `--check` also confirms each copy. |
 
 Threadvault never prints the value of any of these. Access keys and database
 passwords are stripped from every log line, error message and `--json` payload.
@@ -606,24 +669,28 @@ passwords are stripped from every log line, error message and `--json` payload.
 | Flag | When to use it |
 |---|---|
 | `--json` | Every `migrate` command and `doctor` can print a machine-readable final summary. Check the exit code as well. |
-| `--state <path>` | Keep one replay ledger for remap, apply, incremental planning, verify, reattribute and writeback. |
+| `--state <path>` | Keep one replay ledger for remap, apply, incremental planning, verify, reattribute, relink and writeback. |
 | `--incremental` | Plan compares selected histories with the ledger offline for file input. Apply revisits finished threads and sends only unseen replayable IDs. |
 | `--workers <n>` | Apply runs 1 to 64 parallel queues. The default is 1. Each thread stays serial. |
 | `--admin-acs-id <id>` | Supply a target member who can invite the replacement migrator on every resumed thread. |
 | `--force` | Use only with incremental apply after reviewing a shrink or changed prefix. It cannot bypass missing proof of a legacy delivery. |
-| `--thread-ids <file>` | Extract bypasses listing. Verify and reattribute limit their scope to the listed source threads. Use one source ID per line. |
+| `--thread-ids <file>` | Extract bypasses listing. Verify, reattribute and relink limit their scope to the listed source threads. Use one source ID per line. |
 | `--changed-since <iso>` | Extract lists accessible threads and keeps those whose last message is at or after the adjusted cutoff. Include a timezone. |
 | `--margin <seconds>` | Extract subtracts this overlap from the cutoff. The default is 3600 seconds. Use 0 for the exact cutoff. |
 | `--also-thread-ids <file>` | Add explicit source IDs to the extract selection. Use this with activity filtering instead of combining `--changed-since` and `--thread-ids`. |
 | `--order-sample <n>` | Verify checks up to this many multi-message threads for nondecreasing original timestamps. The default is 0. |
 | `--seed-from-db` | Remap reads existing target IDs with `remap.seedQuery`. Review the preview before appending seeds with `--commit`. |
 | `--ensure-participants <file>` | Give apply and verify the same JSONL records containing `legacyThreadId` and a ledger `key` for each required member. |
-| `--commit` | Apply, remap, reattribute, writeback and mirror database backfill preview changes without this flag. Extract writes its output directly and rehearse writes a test thread. |
+| `--commit` | Apply, remap, reattribute, relink, relink-previews, writeback and mirror database backfill preview changes without this flag. Extract writes its output directly and rehearse writes a test thread. |
 | `--clear-stale` | Writeback with `--commit` clears other-resource identities that the ledger does not replace. Review stale users first. |
 | `--concurrency <n>` | Extract, verify and mirror backfill walk up to this many threads at once. The default is 4. |
 | `--no-bodies` | Extract omits message content for planning and verification. Apply refuses these dumps. |
 | `--mint` | Rehearse creates temporary identities on an empty target and removes them afterwards. |
 | `--from-twilio` | Mirror backfill reads Twilio Conversations. |
+| `--attachments <file>` | Remap, relink and relink-previews read the manifest from `migrate attachments`. Only `ok` rows are used. |
+| `--check` | Attachments reads each file's type and size from the source, and confirms each copy when `ATTACHMENTS_TARGET_SAS_URL` is set. |
+| `--files <path>` | Attachments writes each blob name to copy once per line, for `azcopy --list-of-files`. |
+| `--preview <column...>` | Relink-previews rewrites these columns. Use `table.column` or `schema.table.column` in the exact case. |
 
 ### Reading your own tables
 
